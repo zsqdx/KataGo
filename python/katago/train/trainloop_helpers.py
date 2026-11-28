@@ -53,6 +53,9 @@ KATAGO_STEP_NORMS_ONLY_AT_PRINT (default 1):
 KATAGO_DEFER_GNORM_SYNC (default 1):
   Record the clipped gradient norm as a tensor and convert to a float only at end-of-batch metric collection,
   instead of forcing a GPU sync between backward and optimizer step.
+KATAGO_LOOKAHEAD_FOREACH (default 1):
+  Perform lookahead sync/restore with three torch._foreach multi-tensor launches instead of
+  three per parameter. Same elementwise arithmetic.
 KATAGO_DDP_BF16_GRAD_COMPRESSION (default 0):
   Under DDP, all-reduce gradients in bf16 (PyTorch's bf16_compress_hook) instead of fp32,
   halving gradient communication. This rounds each gradient to bf16 before averaging, a
@@ -637,3 +640,38 @@ def set_snapshot_metrics(metric_sums, metric_weights, metrics, keys):
         if key in metrics:
             metric_sums[key] = metrics[key]
             metric_weights[key] = 1.0
+
+
+def lookahead_sync_(params, slow_params, alpha: float, foreach=None):
+    """Lookahead slow-weight step: slow += alpha * (param - slow), then param = slow.
+
+    With foreach (KATAGO_LOOKAHEAD_FOREACH, default on) this uses three multi-tensor launches
+    instead of three per parameter. Same elementwise arithmetic.
+    """
+    if foreach is None:
+        foreach = env_flag("KATAGO_LOOKAHEAD_FOREACH", default=True)
+    if len(params) == 0:
+        return
+    with torch.no_grad():
+        if foreach:
+            diffs = torch._foreach_sub(params, slow_params)
+            torch._foreach_add_(slow_params, diffs, alpha=alpha)
+            torch._foreach_copy_(params, slow_params)
+        else:
+            for param, slow in zip(params, slow_params):
+                slow.add_(param - slow, alpha=alpha)
+                param.copy_(slow)
+
+
+def lookahead_restore_(params, slow_params, foreach=None):
+    """Copy slow weights back to fast weights (param = slow)."""
+    if foreach is None:
+        foreach = env_flag("KATAGO_LOOKAHEAD_FOREACH", default=True)
+    if len(params) == 0:
+        return
+    with torch.no_grad():
+        if foreach:
+            torch._foreach_copy_(params, slow_params)
+        else:
+            for param, slow in zip(params, slow_params):
+                param.copy_(slow)

@@ -1211,12 +1211,13 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
     logging.info(f"Optimizer: " + train_state.get("optimizer_name","SGD"))
 
-    lookahead_cache = {}
+    lookahead_params = []
+    lookahead_slow_params = []
     if lookahead_k is not None:
         for param_group in optimizer.param_groups:
             for param in param_group["params"]:
-                lookahead_cache[param] = torch.zeros_like(param.data)
-                lookahead_cache[param] = lookahead_cache[param].copy_(param.data)
+                lookahead_params.append(param.data)
+                lookahead_slow_params.append(param.data.clone())
         logging.info(f"Using lookahead optimizer {lookahead_alpha} {lookahead_k}")
 
     # EPOCHS AND LR ---------------------------------------------------------------------
@@ -1906,11 +1907,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 if lookahead_k is not None:
                     lookahead_counter += 1
                     if lookahead_counter >= lookahead_k:
-                        for param_group in optimizer.param_groups:
-                            for param in param_group["params"]:
-                                slow_param_data = lookahead_cache[param]
-                                slow_param_data.add_(param.data.detach() - slow_param_data, alpha=lookahead_alpha)
-                                param.data.copy_(slow_param_data)
+                        trainloop_helpers.lookahead_sync_(lookahead_params, lookahead_slow_params, lookahead_alpha)
                         lookahead_counter = 0
                         in_between_lookaheads = False
                     else:
@@ -1932,10 +1929,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
         # Discard the gradient updates from the leftover batches in the sub epoch from lookahead.
         # This wastes a very tiny bit, but makes it so that we can be in sync and deterministic on ends of subepochs/epochs.
         if lookahead_k is not None:
-            for param_group in optimizer.param_groups:
-                for param in param_group["params"]:
-                    slow_param_data = lookahead_cache[param]
-                    param.data.copy_(slow_param_data)
+            trainloop_helpers.lookahead_restore_(lookahead_params, lookahead_slow_params)
 
         # Incremented on every rank, not just rank 0, so that the counter stays in sync across DDP
         # processes. Under -lr-cycle-* the counter determines the LR, and all ranks must apply the
