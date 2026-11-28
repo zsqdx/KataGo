@@ -1716,7 +1716,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             logging.info("Currently up to data row " + str(train_state["total_num_data_rows"]))
             lookahead_counter = 0
             pending_metrics = None
-            for batch in data_processing_pytorch.read_npz_training_data(
+            for batch in trainloop_helpers.prefetch_batches(data_processing_pytorch.read_npz_training_data(
                 train_files_to_use,
                 batch_size,
                 world_size,
@@ -1727,7 +1727,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 include_meta=raw_model.get_has_metadata_encoder(),
                 model_config=model_config,
                 prefetch_depth=data_prefetch_depth,
-            ):
+            )):
                 optimizer.zero_grad(set_to_none=True)
                 extra_outputs = None
                 # if raw_model.get_has_metadata_encoder():

@@ -60,6 +60,12 @@ KATAGO_DEFER_METRICS_SYNC (default 1):
   Read batch metric tensors back to CPU via an asynchronous pinned copy queued before the
   optimizer step and picked up one batch later (logging batches still read immediately),
   avoiding a blocking GPU sync between batches.
+KATAGO_DATA_PREFETCH_THREAD (default 1):
+  Prepare the next batches on a background thread so host slicing, H2D transfer, and batch
+  preprocessing overlap with GPU training.
+KATAGO_ASYNC_PREFETCH_STREAM (default 1):
+  When KATAGO_DATA_PREFETCH_THREAD is enabled on CUDA, stage H2D copies through a reusable
+  pinned buffer ring and run batch preprocessing on a dedicated CUDA stream.
 KATAGO_DDP_BF16_GRAD_COMPRESSION (default 0):
   Under DDP, all-reduce gradients in bf16 (PyTorch's bf16_compress_hook) instead of fp32,
   halving gradient communication. This rounds each gradient to bf16 before averaging, a
@@ -104,6 +110,8 @@ KATAGO_PACKED_TOKENS (default 1):
 import logging
 import math
 import os
+import queue
+import threading
 from collections import defaultdict
 
 import torch
@@ -729,3 +737,71 @@ class AsyncMetricsReadback:
             del ret["gnorm_batch"]
             ret.pop("exgnorm_sum", None)
         return ret
+
+
+_PREFETCH_TLS = threading.local()
+
+
+def is_async_prefetch_worker() -> bool:
+    return bool(getattr(_PREFETCH_TLS, "use_async_stream", False))
+
+
+def prefetch_batches(batch_iterator, depth: int = 2):
+    """Iterate `batch_iterator` on a background thread, keeping up to `depth` prepared batches
+    ahead of the consumer (KATAGO_DATA_PREFETCH_THREAD, default on).
+
+    With KATAGO_ASYNC_PREFETCH_STREAM=1 (default on CUDA), data_processing_pytorch stages numpy
+    slices through pinned buffers on a dedicated CUDA stream and attaches a ready event, which
+    this consumer waits on and pairs with record_stream on each batch tensor.
+    """
+    if not env_flag("KATAGO_DATA_PREFETCH_THREAD", default=True):
+        yield from batch_iterator
+        return
+    use_async_stream = env_flag("KATAGO_ASYNC_PREFETCH_STREAM", default=True) and torch.cuda.is_available()
+    batches = queue.Queue(maxsize=max(1, depth))
+    done = object()
+    stop = threading.Event()
+
+    def put(item):
+        while not stop.is_set():
+            try:
+                batches.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def worker():
+        _PREFETCH_TLS.use_async_stream = use_async_stream
+        try:
+            for batch in batch_iterator:
+                if not put(batch):
+                    return
+            put(done)
+        except BaseException as e:  # re-raised in the consumer
+            put(e)
+        finally:
+            _PREFETCH_TLS.use_async_stream = False
+
+    thread = threading.Thread(target=worker, name="katago-data-prefetch", daemon=True)
+    thread.start()
+    try:
+        while True:
+            item = batches.get()
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            if isinstance(item, dict):
+                ready_ev = item.pop("_katago_ready_event", None)
+                if ready_ev is not None:
+                    dev = next((v.device for v in item.values() if isinstance(v, torch.Tensor) and v.is_cuda), None)
+                    if dev is not None:
+                        cur_stream = torch.cuda.current_stream(dev)
+                        cur_stream.wait_event(ready_ev)
+                        for v in item.values():
+                            if isinstance(v, torch.Tensor) and v.is_cuda:
+                                v.record_stream(cur_stream)
+            yield item
+    finally:
+        stop.set()

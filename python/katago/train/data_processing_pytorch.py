@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 
@@ -38,9 +39,29 @@ def read_npz_training_data(
     prefetch_depth: int = 1,
 ):
     rand = np.random.default_rng(seed=list(os.urandom(12)))
+    from .trainloop_helpers import is_async_prefetch_worker
+    use_async_stream = is_async_prefetch_worker() and torch.device(device).type == "cuda"
+    prefetch_stream = torch.cuda.Stream(device=device) if use_async_stream else None
+    num_pin_slots = 4
+    pinned_slots = [{} for _ in range(num_pin_slots)] if use_async_stream else None
+    slot_h2d_events = [None] * num_pin_slots if use_async_stream else None
+    slot_idx = 0
+
+    def transfer(slot_dict, key: str, np_arr):
+        src = torch.from_numpy(np_arr)
+        if not use_async_stream:
+            return src.to(device)
+        buf = slot_dict.get(key)
+        if buf is None or buf.shape != src.shape or buf.dtype != src.dtype:
+            buf = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+            slot_dict[key] = buf
+        buf.copy_(src)
+        return buf.to(device, non_blocking=True)
+
     num_bin_features = modelconfigs.get_num_bin_input_features(model_config)
     num_global_features = modelconfigs.get_num_global_input_features(model_config)
-    (h_base,h_builder) = build_history_matrices(model_config, device)
+    with (torch.cuda.stream(prefetch_stream) if use_async_stream else contextlib.nullcontext()):
+        (h_base,h_builder) = build_history_matrices(model_config, device)
 
     # Version 16 always predicts q values; version 17+ does so only when configured.
     include_qvalues = model_config["version"] == 16 or (
@@ -108,78 +129,99 @@ def read_npz_training_data(
     # so memory scales linearly with prefetch_depth
     # (times world_size, since every rank loads each file).
     prefetch_depth = max(1, prefetch_depth)
-    with ThreadPoolExecutor(max_workers=prefetch_depth) as executor:
-        # Keep a queue of in-flight loads: the head is the file being consumed,
-        # and up to prefetch_depth more are loading/loaded behind it.
-        pending = deque()
-        next_index = 0
-        while next_index < len(npz_files) and len(pending) <= prefetch_depth:
-            pending.append(executor.submit(load_npz_file, npz_files[next_index]))
-            next_index += 1
-
-        while pending:
-            future = pending.popleft()
-            (npz_file, binaryInputNCHW, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove) = future.result()
-
-            # The arrays already hold only this rank's rows (selected in load_npz_file),
-            # so the first dim is num_whole_steps * batch_size.
-            num_whole_steps = binaryInputNCHW.shape[0] // batch_size
-
-            logging.info(f"Beginning {npz_file} with {num_whole_steps * world_size} usable batches, my rank is {rank}")
-
-            # Top the pipeline back up so prefetch_depth files stay in flight.
-            if next_index < len(npz_files):
-                logging.info(f"Preloading {npz_files[next_index]} while processing this file")
+    try:
+        with ThreadPoolExecutor(max_workers=prefetch_depth) as executor:
+            # Keep a queue of in-flight loads: the head is the file being consumed,
+            # and up to prefetch_depth more are loading/loaded behind it.
+            pending = deque()
+            next_index = 0
+            while next_index < len(npz_files) and len(pending) <= prefetch_depth:
                 pending.append(executor.submit(load_npz_file, npz_files[next_index]))
                 next_index += 1
 
-            for n in range(num_whole_steps):
-                start = n * batch_size
-                end = start + batch_size
+            while pending:
+                future = pending.popleft()
+                (npz_file, binaryInputNCHW, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove) = future.result()
 
-                batch_binaryInputNCHW = torch.from_numpy(binaryInputNCHW[start:end]).to(device)
-                batch_globalInputNC = torch.from_numpy(globalInputNC[start:end]).to(device)
-                batch_policyTargetsNCMove = torch.from_numpy(policyTargetsNCMove[start:end]).to(device)
-                batch_globalTargetsNC = torch.from_numpy(globalTargetsNC[start:end]).to(device)
-                batch_scoreDistrN = torch.from_numpy(scoreDistrN[start:end]).to(device)
-                batch_valueTargetsNCHW = torch.from_numpy(valueTargetsNCHW[start:end]).to(device)
-                if include_meta:
-                    batch_metadataInputNC = torch.from_numpy(metadataInputNC[start:end]).to(device)
-                if include_qvalues:
-                    batch_qValueTargetsNCMove = torch.from_numpy(qValueTargetsNCMove[start:end]).to(device)
+                # The arrays already hold only this rank's rows (selected in load_npz_file),
+                # so the first dim is num_whole_steps * batch_size.
+                num_whole_steps = binaryInputNCHW.shape[0] // batch_size
 
-                (batch_binaryInputNCHW, batch_globalInputNC) = apply_history_matrices(
-                    model_config, batch_binaryInputNCHW, batch_globalInputNC, batch_globalTargetsNC, h_base, h_builder
-                )
+                logging.info(f"Beginning {npz_file} with {num_whole_steps * world_size} usable batches, my rank is {rank}")
 
-                if randomize_symmetries:
-                    symm = int(rand.integers(0,8))
-                    batch_binaryInputNCHW = apply_symmetry(batch_binaryInputNCHW, symm)
-                    batch_policyTargetsNCMove = apply_symmetry_policy(batch_policyTargetsNCMove, symm, pos_len)
-                    batch_valueTargetsNCHW = apply_symmetry(batch_valueTargetsNCHW, symm)
+                # Top the pipeline back up so prefetch_depth files stay in flight.
+                if next_index < len(npz_files):
+                    logging.info(f"Preloading {npz_files[next_index]} while processing this file")
+                    pending.append(executor.submit(load_npz_file, npz_files[next_index]))
+                    next_index += 1
+
+                for n in range(num_whole_steps):
+                    start = n * batch_size
+                    end = start + batch_size
+
+                    slot_dict = None
+                    if use_async_stream:
+                        slot = slot_idx % num_pin_slots
+                        ev_prev = slot_h2d_events[slot]
+                        if ev_prev is not None:
+                            ev_prev.synchronize()
+                        slot_dict = pinned_slots[slot]
+
+                    with (torch.cuda.stream(prefetch_stream) if use_async_stream else contextlib.nullcontext()):
+                        batch_binaryInputNCHW = transfer(slot_dict, "bin", binaryInputNCHW[start:end])
+                        batch_globalInputNC = transfer(slot_dict, "glob", globalInputNC[start:end])
+                        batch_policyTargetsNCMove = transfer(slot_dict, "pol", policyTargetsNCMove[start:end])
+                        batch_globalTargetsNC = transfer(slot_dict, "gtgt", globalTargetsNC[start:end])
+                        batch_scoreDistrN = transfer(slot_dict, "sdist", scoreDistrN[start:end])
+                        batch_valueTargetsNCHW = transfer(slot_dict, "vtgt", valueTargetsNCHW[start:end])
+                        if include_meta:
+                            batch_metadataInputNC = transfer(slot_dict, "meta", metadataInputNC[start:end])
+                        if include_qvalues:
+                            batch_qValueTargetsNCMove = transfer(slot_dict, "qval", qValueTargetsNCMove[start:end])
+                        if use_async_stream:
+                            slot_h2d_events[slot] = prefetch_stream.record_event()
+                            slot_idx += 1
+
+                        (batch_binaryInputNCHW, batch_globalInputNC) = apply_history_matrices(
+                            model_config, batch_binaryInputNCHW, batch_globalInputNC, batch_globalTargetsNC, h_base, h_builder
+                        )
+
+                        if randomize_symmetries:
+                            symm = int(rand.integers(0,8))
+                            batch_binaryInputNCHW = apply_symmetry(batch_binaryInputNCHW, symm)
+                            batch_policyTargetsNCMove = apply_symmetry_policy(batch_policyTargetsNCMove, symm, pos_len)
+                            batch_valueTargetsNCHW = apply_symmetry(batch_valueTargetsNCHW, symm)
+                            if include_qvalues:
+                                batch_qValueTargetsNCMove = apply_symmetry_policy(batch_qValueTargetsNCMove, symm, pos_len)
+
+                        batch_binaryInputNCHW = batch_binaryInputNCHW.contiguous()
+                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.contiguous()
+                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.contiguous()
+                        if include_qvalues:
+                            batch_qValueTargetsNCMove = batch_qValueTargetsNCMove.contiguous()
+                        ready_ev = prefetch_stream.record_event() if use_async_stream else None
+
+                    batch = dict(
+                        binaryInputNCHW = batch_binaryInputNCHW,
+                        globalInputNC = batch_globalInputNC,
+                        policyTargetsNCMove = batch_policyTargetsNCMove,
+                        globalTargetsNC = batch_globalTargetsNC,
+                        scoreDistrN = batch_scoreDistrN,
+                        valueTargetsNCHW = batch_valueTargetsNCHW,
+                    )
+                    if include_meta:
+                        batch["metadataInputNC"] = batch_metadataInputNC
                     if include_qvalues:
-                        batch_qValueTargetsNCMove = apply_symmetry_policy(batch_qValueTargetsNCMove, symm, pos_len)
+                        batch["qValueTargetsNCMove"] = batch_qValueTargetsNCMove
+                    if ready_ev is not None:
+                        batch["_katago_ready_event"] = ready_ev
 
-                batch_binaryInputNCHW = batch_binaryInputNCHW.contiguous()
-                batch_policyTargetsNCMove = batch_policyTargetsNCMove.contiguous()
-                batch_valueTargetsNCHW = batch_valueTargetsNCHW.contiguous()
-                if include_qvalues:
-                    batch_qValueTargetsNCMove = batch_qValueTargetsNCMove.contiguous()
-
-                batch = dict(
-                    binaryInputNCHW = batch_binaryInputNCHW,
-                    globalInputNC = batch_globalInputNC,
-                    policyTargetsNCMove = batch_policyTargetsNCMove,
-                    globalTargetsNC = batch_globalTargetsNC,
-                    scoreDistrN = batch_scoreDistrN,
-                    valueTargetsNCHW = batch_valueTargetsNCHW,
-                )
-                if include_meta:
-                    batch["metadataInputNC"] = batch_metadataInputNC
-                if include_qvalues:
-                    batch["qValueTargetsNCMove"] = batch_qValueTargetsNCMove
-
-                yield batch
+                    yield batch
+    finally:
+        if slot_h2d_events is not None:
+            for ev in slot_h2d_events:
+                if ev is not None:
+                    ev.synchronize()
 
 
 def apply_symmetry_policy(tensor, symm, pos_len):
