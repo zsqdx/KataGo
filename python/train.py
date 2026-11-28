@@ -1584,6 +1584,24 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     training_metrics_fn = trainloop_helpers.make_training_metrics_fn(metrics_obj, no_compile, model_norms_only_at_print)
     step_norm_tracker = trainloop_helpers.StepNormTracker(optimizer)
     gnorm_watcher = trainloop_helpers.GnormWatcher()
+    defer_metrics_sync = trainloop_helpers.get_defer_metrics_sync()
+    metrics_reader = trainloop_helpers.AsyncMetricsReadback() if defer_metrics_sync else None
+
+    def account_batch_metrics(batch_metrics, batch_gnorm_cap, batch_lookahead_counter, readback):
+        if readback is not None:
+            batch_metrics = metrics_reader.finish(readback, batch_metrics)
+        else:
+            batch_metrics = trainloop_helpers.detensorify_metrics(batch_metrics)
+        gnorm_watcher.observe(batch_metrics, gnorm_cap=batch_gnorm_cap)
+        if lookahead_k is not None and lookahead_print:
+            # Only accumulate metrics when lookahead is synced if lookahead_print is True
+            if batch_lookahead_counter == 0:
+                accumulate_metrics(running_metrics["sums"], running_metrics["weights"], batch_metrics, batch_size, decay=math.exp(-0.005 * lookahead_k), new_weight=1.0)
+            else:
+                accumulate_metrics(running_metrics["sums"], running_metrics["weights"], batch_metrics, batch_size, decay=1.0, new_weight=0.0)
+        else:
+            accumulate_metrics(running_metrics["sums"], running_metrics["weights"], batch_metrics, batch_size, decay=0.995, new_weight=1.0)
+        return batch_metrics
 
     scaler = None
     if use_fp16:
@@ -1697,6 +1715,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             logging.info("This subepoch, using files: " + str(train_files_to_use))
             logging.info("Currently up to data row " + str(train_state["total_num_data_rows"]))
             lookahead_counter = 0
+            pending_metrics = None
             for batch in data_processing_pytorch.read_npz_training_data(
                 train_files_to_use,
                 batch_size,
@@ -1819,6 +1838,12 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 # Store parameters to later calculate empirical step vector length
                 step_norm_tracker.capture(ddp_model, is_print_batch=is_print_batch)
 
+                metrics_readback = (
+                    metrics_reader.start(metrics)
+                    if metrics_reader is not None and not is_print_batch
+                    else None
+                )
+
                 if scaler is not None:
                     scaler.step(optimizer)
                     scaler.update()
@@ -1834,17 +1859,16 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 train_state["train_steps_since_last_reload"] += batch_size * world_size
                 train_state["global_step_samples"] += batch_size * world_size
 
-                metrics = trainloop_helpers.detensorify_metrics(metrics)
-                gnorm_watcher.observe(metrics, gnorm_cap=gnorm_cap)
-
-                if lookahead_k is not None and lookahead_print:
-                    # Only accumulate metrics when lookahead is synced if lookahead_print is True
-                    if lookahead_counter == 0:
-                        accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=math.exp(-0.005 * lookahead_k), new_weight=1.0)
-                    else:
-                        accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=1.0, new_weight=0.0)
+                if metrics_readback is not None:
+                    if pending_metrics is not None:
+                        account_batch_metrics(*pending_metrics)
+                    pending_metrics = (metrics, gnorm_cap, lookahead_counter, metrics_readback)
+                    metrics = None
                 else:
-                    accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=0.995, new_weight=1.0)
+                    if pending_metrics is not None:
+                        account_batch_metrics(*pending_metrics)
+                        pending_metrics = None
+                    metrics = account_batch_metrics(metrics, gnorm_cap, lookahead_counter, None)
 
 
                 if batch_count_this_epoch % print_train_loss_every_batches == 0:
@@ -1921,6 +1945,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                         train_state["swa_sample_accum"] = 0
                         logging.info("Accumulating SWA")
                         swa_model.update_parameters(raw_model)
+
+            if pending_metrics is not None:
+                account_batch_metrics(*pending_metrics)
+                pending_metrics = None
 
             logging.info("Finished training subepoch!")
 

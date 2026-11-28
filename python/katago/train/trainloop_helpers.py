@@ -56,6 +56,10 @@ KATAGO_DEFER_GNORM_SYNC (default 1):
 KATAGO_LOOKAHEAD_FOREACH (default 1):
   Perform lookahead sync/restore with three torch._foreach multi-tensor launches instead of
   three per parameter. Same elementwise arithmetic.
+KATAGO_DEFER_METRICS_SYNC (default 1):
+  Read batch metric tensors back to CPU via an asynchronous pinned copy queued before the
+  optimizer step and picked up one batch later (logging batches still read immediately),
+  avoiding a blocking GPU sync between batches.
 KATAGO_DDP_BF16_GRAD_COMPRESSION (default 0):
   Under DDP, all-reduce gradients in bf16 (PyTorch's bf16_compress_hook) instead of fp32,
   halving gradient communication. This rounds each gradient to bf16 before averaging, a
@@ -675,3 +679,53 @@ def lookahead_restore_(params, slow_params, foreach=None):
         else:
             for param, slow in zip(params, slow_params):
                 param.copy_(slow)
+
+
+def get_defer_metrics_sync() -> bool:
+    return env_flag("KATAGO_DEFER_METRICS_SYNC", default=True)
+
+
+class AsyncMetricsReadback:
+    """Non-blocking counterpart of detensorify_metrics (KATAGO_DEFER_METRICS_SYNC).
+
+    start(metrics) stacks CUDA metric tensors, queues a non-blocking copy into a ping-pong pinned
+    host buffer and removes those keys from `metrics`. finish(handle, metrics) synchronizes on the
+    copy's CUDA event (not the whole stream) and returns the same dict detensorify_metrics would
+    have returned. Call start before the optimizer step and finish one batch later so the copy
+    completes while later GPU work is already queued.
+    """
+
+    def __init__(self):
+        self.buffers = [None, None]
+        self.next_buffer = 0
+
+    def start(self, metrics):
+        tensor_keys = [key for key, value in metrics.items() if isinstance(value, torch.Tensor)]
+        if len(tensor_keys) == 0 or not all(metrics[key].is_cuda for key in tensor_keys):
+            return None
+        stacked = torch.stack([metrics[key].detach().reshape([]).float() for key in tensor_keys])
+        buf = self.buffers[self.next_buffer]
+        if buf is None or buf.numel() != len(tensor_keys):
+            buf = torch.empty(len(tensor_keys), dtype=torch.float32).pin_memory()
+            self.buffers[self.next_buffer] = buf
+        self.next_buffer = 1 - self.next_buffer
+        buf.copy_(stacked, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        for key in tensor_keys:
+            del metrics[key]
+        return (tensor_keys, buf, event)
+
+    @staticmethod
+    def finish(handle, metrics):
+        tensor_keys, buf, event = handle
+        event.synchronize()
+        values = buf.tolist()
+        # Any tensors added after start take the blocking path.
+        ret = detensorify_metrics(metrics)
+        for key, value in zip(tensor_keys, values):
+            ret[key] = value
+        if "gnorm_batch" in ret and not (math.isfinite(ret["gnorm_batch"]) and ret["gnorm_batch"] < 1e30):
+            del ret["gnorm_batch"]
+            ret.pop("exgnorm_sum", None)
+        return ret
