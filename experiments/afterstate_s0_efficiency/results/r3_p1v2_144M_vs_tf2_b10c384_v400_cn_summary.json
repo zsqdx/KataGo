@@ -1,0 +1,372 @@
+{
+  "cand_name": "r3_p1v2_144M",
+  "base_name": "kata1_tf2_b10c384",
+  "num_games": 100,
+  "ignored_games": 0,
+  "W_L_D": "1-99-0",
+  "wins": 1,
+  "losses": 99,
+  "draws": 0,
+  "cand_as_black": {
+    "W": 0,
+    "L": 50,
+    "D": 0
+  },
+  "cand_as_white": {
+    "W": 1,
+    "L": 49,
+    "D": 0
+  },
+  "win_rate": 0.01,
+  "elo_diff": -798.25,
+  "wilson_95ci": {
+    "win_rate": [
+      0.001767,
+      0.054486
+    ],
+    "elo_diff": [
+      -1100.76,
+      -495.75
+    ]
+  },
+  "game_binom_p_two_sided": 0.0,
+  "paired_openings": {
+    "num_matched_pairs": 50,
+    "distinct_openings_seen": 50,
+    "pair_outcomes": {
+      "2-0": 0,
+      "1.5-0.5": 0,
+      "1-1": 1,
+      "0.5-1.5": 0,
+      "0-2": 49
+    },
+    "paired_win_rate": 0.01,
+    "paired_se": 0.01,
+    "paired_elo_diff": -798.25,
+    "bootstrap_95ci_win_rate": [
+      0.0,
+      0.03
+    ],
+    "bootstrap_95ci_elo_diff": [
+      "-inf",
+      -603.86
+    ],
+    "mcnemar_exact_p_two_sided": 0.0,
+    "bootstrap_p_two_sided": 0.0
+  },
+  "diagnostics": {
+    "mean_game_length": 168.43,
+    "median_game_length": 173.0,
+    "min_game_length": 78,
+    "max_game_length": 477,
+    "resign_count": 99,
+    "resign_rate": 0.99,
+    "resigned_only": {
+      "W": 1,
+      "L": 98,
+      "num_games": 99,
+      "win_rate": 0.010101
+    },
+    "scored_only": {
+      "W": 0,
+      "L": 1,
+      "D": 0,
+      "num_games": 1,
+      "win_rate": 0.0
+    },
+    "early_pass_le60_count": 0,
+    "early_double_pass_lt80_count": 0,
+    "sgf_ru_tags": [
+      "koSIMPLEscoreAREAtaxNONEsui0"
+    ],
+    "sgf_km_tags": [
+      "7.5"
+    ]
+  },
+  "timing": {
+    "wall_elapsed_s": 93.638,
+    "games_per_min": 64.08,
+    "total_nn_rows": 3292725,
+    "total_nn_batches": 458032,
+    "aggregate_avg_batch_size": 7.19
+  },
+  "per_gpu": [
+    {
+      "gpu_id": 0,
+      "cpu_affinity": "0-23",
+      "num_openings": 7,
+      "global_opening_ids": [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48
+      ],
+      "num_games": 14,
+      "elapsed_s": 93.605,
+      "games_per_min": 8.97,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:12:08+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 260443,
+          "nn_batches": 43479,
+          "avg_batch_size": 5.99009
+        },
+        {
+          "model_hint": "2026-12-17 01:12:08+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 267862,
+          "nn_batches": 44137,
+          "avg_batch_size": 6.06888
+        }
+      ]
+    },
+    {
+      "gpu_id": 1,
+      "cpu_affinity": "24-47",
+      "num_openings": 7,
+      "global_opening_ids": [
+        1,
+        9,
+        17,
+        25,
+        33,
+        41,
+        49
+      ],
+      "num_games": 14,
+      "elapsed_s": 77.359,
+      "games_per_min": 10.86,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:52+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 244333,
+          "nn_batches": 34006,
+          "avg_batch_size": 7.185
+        },
+        {
+          "model_hint": "2026-12-17 01:11:52+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 245355,
+          "nn_batches": 33925,
+          "avg_batch_size": 7.23228
+        }
+      ]
+    },
+    {
+      "gpu_id": 2,
+      "cpu_affinity": "48-71",
+      "num_openings": 6,
+      "global_opening_ids": [
+        2,
+        10,
+        18,
+        26,
+        34,
+        42
+      ],
+      "num_games": 12,
+      "elapsed_s": 66.275,
+      "games_per_min": 10.86,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:40+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 212881,
+          "nn_batches": 29133,
+          "avg_batch_size": 7.30721
+        },
+        {
+          "model_hint": "2026-12-17 01:11:41+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 222129,
+          "nn_batches": 29011,
+          "avg_batch_size": 7.65672
+        }
+      ]
+    },
+    {
+      "gpu_id": 3,
+      "cpu_affinity": "72-95",
+      "num_openings": 6,
+      "global_opening_ids": [
+        3,
+        11,
+        19,
+        27,
+        35,
+        43
+      ],
+      "num_games": 12,
+      "elapsed_s": 56.436,
+      "games_per_min": 12.76,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:31+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 184976,
+          "nn_batches": 24492,
+          "avg_batch_size": 7.55251
+        },
+        {
+          "model_hint": "2026-12-17 01:11:31+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 190510,
+          "nn_batches": 24387,
+          "avg_batch_size": 7.81195
+        }
+      ]
+    },
+    {
+      "gpu_id": 4,
+      "cpu_affinity": "96-119",
+      "num_openings": 6,
+      "global_opening_ids": [
+        4,
+        12,
+        20,
+        28,
+        36,
+        44
+      ],
+      "num_games": 12,
+      "elapsed_s": 49.251,
+      "games_per_min": 14.62,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:24+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 147599,
+          "nn_batches": 22804,
+          "avg_batch_size": 6.4725
+        },
+        {
+          "model_hint": "2026-12-17 01:11:24+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 150413,
+          "nn_batches": 23102,
+          "avg_batch_size": 6.51082
+        }
+      ]
+    },
+    {
+      "gpu_id": 5,
+      "cpu_affinity": "120-143",
+      "num_openings": 6,
+      "global_opening_ids": [
+        5,
+        13,
+        21,
+        29,
+        37,
+        45
+      ],
+      "num_games": 12,
+      "elapsed_s": 60.566,
+      "games_per_min": 11.89,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:35+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 185788,
+          "nn_batches": 27412,
+          "avg_batch_size": 6.77762
+        },
+        {
+          "model_hint": "2026-12-17 01:11:35+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 191175,
+          "nn_batches": 26648,
+          "avg_batch_size": 7.17408
+        }
+      ]
+    },
+    {
+      "gpu_id": 6,
+      "cpu_affinity": "144-167",
+      "num_openings": 6,
+      "global_opening_ids": [
+        6,
+        14,
+        22,
+        30,
+        38,
+        46
+      ],
+      "num_games": 12,
+      "elapsed_s": 55.562,
+      "games_per_min": 12.96,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:30+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 178234,
+          "nn_batches": 23447,
+          "avg_batch_size": 7.60157
+        },
+        {
+          "model_hint": "2026-12-17 01:11:30+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 186344,
+          "nn_batches": 23677,
+          "avg_batch_size": 7.87025
+        }
+      ]
+    },
+    {
+      "gpu_id": 7,
+      "cpu_affinity": "168-191",
+      "num_openings": 6,
+      "global_opening_ids": [
+        7,
+        15,
+        23,
+        31,
+        39,
+        47
+      ],
+      "num_games": 12,
+      "elapsed_s": 60.424,
+      "games_per_min": 11.92,
+      "nn_stats": [
+        {
+          "model_hint": "2026-12-17 01:11:34+0800: /root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+          "nn_rows": 207132,
+          "nn_batches": 24297,
+          "avg_batch_size": 8.525
+        },
+        {
+          "model_hint": "2026-12-17 01:11:35+0800: /root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+          "nn_rows": 217551,
+          "nn_batches": 24075,
+          "avg_batch_size": 9.03639
+        }
+      ]
+    }
+  ],
+  "match_name": "r3_p1v2_144M_vs_tf2_b10c384_v400_cn",
+  "config": {
+    "ruleset": "chinese",
+    "visits": 400,
+    "visits_cand": 400,
+    "visits_base": 400,
+    "num_games": 100,
+    "num_openings": 50,
+    "repeats": 1,
+    "gpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "profile_per_gpu": {
+      "game_threads": 32,
+      "search_threads": 4,
+      "max_batch_size": 128,
+      "nn_cache_pow2": 21,
+      "nn_mutex_pow2": 17
+    },
+    "allow_resign": true,
+    "temp_early": 0.0,
+    "temp": 0.0,
+    "cand_model": "/root/autodl-tmp/katago_r3/runs/r3_b10c384_pillar1_144M/r3_b10c384_pillar1_144M_ema_best.bin.gz",
+    "base_model": "/root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+    "openings_file": "/root/autodl-tmp/katago_r3/pillar1_afterstate/openings_100.startposes.txt",
+    "merged_sgf": "/root/autodl-tmp/katago_r3/matches/r3_p1v2_144M_vs_tf2_b10c384_v400_cn/games.sgf",
+    "merged_jsonl": "/root/autodl-tmp/katago_r3/matches/r3_p1v2_144M_vs_tf2_b10c384_v400_cn/paired_results.jsonl"
+  }
+}

@@ -1,0 +1,247 @@
+{
+  "audit_verdict": "PASS",
+  "elapsed_s": 32.47,
+  "gpu_touched": false,
+  "chronology_and_game_id_disjointness": {
+    "dec_dev_sha256_ok": true,
+    "dec_holdout_sha256_ok": true,
+    "dec_dev_rows": 8192,
+    "dec_dev_unique_games": 1000,
+    "dec_dev_unique_boards": 8071,
+    "dec_holdout_rows": 16384,
+    "dec_holdout_unique_games": 1500,
+    "dec_holdout_unique_boards": 16058,
+    "holdout19_rows": 12452,
+    "holdout19_unique_games": 3113,
+    "holdout19_unique_boards": 12452,
+    "manifest_game_hashes_exact_match": true,
+    "mtime_ranges": {
+      "day_2026-12-10": [
+        1796860810,
+        1796947200
+      ],
+      "day_2026-12-11_train": [
+        1796947201,
+        1797033599
+      ],
+      "dec_dev": [
+        1797028090,
+        1797030240
+      ],
+      "dec_holdout": [
+        1797030243,
+        1797033599
+      ]
+    },
+    "strict_chronological_order": {
+      "d10_le_d11": true,
+      "d11_train_games_plus_eval_eq_source_total": true,
+      "d11_source_total_19x19_games": 38152,
+      "d11_kept_train_games": 35652,
+      "dec_dev_lt_dec_holdout_by_mtime_filename": true,
+      "dev_max_to_holdout_min_gap_seconds": 3,
+      "day_manifest_mtime_logged_pre_exclusion": true
+    },
+    "eval_vs_eval_overlaps": {
+      "dec_dev_vs_dec_holdout_games": 0,
+      "dec_dev_vs_dec_holdout_boards": 0,
+      "dec_dev_vs_dec_holdout_shared_board_stones_range": [],
+      "holdout19_vs_dec_dev_games": 0,
+      "holdout19_vs_dec_holdout_games": 0,
+      "holdout19_vs_dec_dev_boards": 0,
+      "holdout19_vs_dec_holdout_boards": 0
+    }
+  },
+  "day_2026_12_11_full_16chunk_leakage_scan": {
+    "rows_scanned": 2365380,
+    "unique_game_ids": 35652,
+    "scan_seconds": 26.77,
+    "vs_dec_dev": {
+      "gid_u64_hits": 0,
+      "game_hash_24b_hits": 0,
+      "board_exact_hits": 0
+    },
+    "vs_dec_holdout": {
+      "gid_u64_hits": 0,
+      "game_hash_24b_hits": 0,
+      "board_exact_hits": 0
+    },
+    "vs_holdout19_20260922": {
+      "gid_u64_hits": 0,
+      "game_hash_24b_hits": 0,
+      "board_exact_hits": 0,
+      "sample_board_hits": []
+    }
+  },
+  "kopta01_zstd_format_checks": [
+    {
+      "day": "2026-12-11",
+      "chunk": "chunk_03.zst",
+      "num_rows": 147499,
+      "sha256_match_manifest": true,
+      "keys_ok": true,
+      "shapes_dtypes_ok": true,
+      "nan_inf_globalInput": 0,
+      "nan_inf_globalTargets": 0,
+      "all_19x19": true,
+      "scoreDistr_bounds_ok": true,
+      "scoreDistr_max_lowerIdx": 607,
+      "scoreDistr_max_upperProp": 99,
+      "scoreDistr_missing_rows": 0,
+      "scoreDistr_decode_ok_2000": true,
+      "csr_indptr_and_move_bounds_ok": true,
+      "p0_cnt_gt0": true,
+      "p1_cnt_gt0": true,
+      "q_vis_gt0": true,
+      "p0_active_ok": true,
+      "p1_active_ok": true,
+      "q_vis_descending_violations": 0,
+      "game_id_u64_exact_500": true,
+      "reconstruct_dense_7keys_ok": true
+    },
+    {
+      "day": "2026-12-11",
+      "chunk": "chunk_11.zst",
+      "num_rows": 147307,
+      "sha256_match_manifest": true,
+      "keys_ok": true,
+      "shapes_dtypes_ok": true,
+      "nan_inf_globalInput": 0,
+      "nan_inf_globalTargets": 0,
+      "all_19x19": true,
+      "scoreDistr_bounds_ok": true,
+      "scoreDistr_max_lowerIdx": 633,
+      "scoreDistr_max_upperProp": 99,
+      "scoreDistr_missing_rows": 0,
+      "scoreDistr_decode_ok_2000": true,
+      "csr_indptr_and_move_bounds_ok": true,
+      "p0_cnt_gt0": true,
+      "p1_cnt_gt0": true,
+      "q_vis_gt0": true,
+      "p0_active_ok": true,
+      "p1_active_ok": true,
+      "q_vis_descending_violations": 0,
+      "game_id_u64_exact_500": true,
+      "reconstruct_dense_7keys_ok": true
+    },
+    {
+      "day": "2026-12-10",
+      "chunk": "chunk_02.zst",
+      "num_rows": 136706,
+      "sha256_match_manifest": true,
+      "keys_ok": true,
+      "shapes_dtypes_ok": true,
+      "nan_inf_globalInput": 0,
+      "nan_inf_globalTargets": 0,
+      "all_19x19": true,
+      "scoreDistr_bounds_ok": true,
+      "scoreDistr_max_lowerIdx": 672,
+      "scoreDistr_max_upperProp": 99,
+      "scoreDistr_missing_rows": 0,
+      "scoreDistr_decode_ok_2000": true,
+      "csr_indptr_and_move_bounds_ok": true,
+      "p0_cnt_gt0": true,
+      "p1_cnt_gt0": true,
+      "q_vis_gt0": true,
+      "p0_active_ok": true,
+      "p1_active_ok": true,
+      "q_vis_descending_violations": 0,
+      "game_id_u64_exact_500": true,
+      "reconstruct_dense_7keys_ok": true,
+      "leak_check": {
+        "vs_dec_dev": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        },
+        "vs_dec_holdout": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        },
+        "vs_holdout19": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        }
+      }
+    },
+    {
+      "day": "2026-12-10",
+      "chunk": "chunk_13.zst",
+      "num_rows": 137372,
+      "sha256_match_manifest": true,
+      "keys_ok": true,
+      "shapes_dtypes_ok": true,
+      "nan_inf_globalInput": 0,
+      "nan_inf_globalTargets": 0,
+      "all_19x19": true,
+      "scoreDistr_bounds_ok": true,
+      "scoreDistr_max_lowerIdx": 693,
+      "scoreDistr_max_upperProp": 99,
+      "scoreDistr_missing_rows": 0,
+      "scoreDistr_decode_ok_2000": true,
+      "csr_indptr_and_move_bounds_ok": true,
+      "p0_cnt_gt0": true,
+      "p1_cnt_gt0": true,
+      "q_vis_gt0": true,
+      "p0_active_ok": true,
+      "p1_active_ok": true,
+      "q_vis_descending_violations": 0,
+      "game_id_u64_exact_500": true,
+      "reconstruct_dense_7keys_ok": true,
+      "leak_check": {
+        "vs_dec_dev": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        },
+        "vs_dec_holdout": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        },
+        "vs_holdout19": {
+          "gid_u64_hits": 0,
+          "game_hash_24b_hits": 0,
+          "board_exact_hits": 0
+        }
+      }
+    }
+  ],
+  "daemon_and_disk_isolation": {
+    "pid": 276699,
+    "alive": true,
+    "cuda_visible_devices": "",
+    "cpus_allowed_list": "160-183",
+    "nice": 19,
+    "log_lines": 6,
+    "log_errors": 0,
+    "log_retries_or_429": 0,
+    "disk_used_gib": 15.87,
+    "disk_free_gib": 204.13,
+    "disk_total_gib": 220.0,
+    "pending_tgz_files": [
+      "2026-12-06npzs.tgz",
+      "2026-12-07npzs.tgz"
+    ],
+    "pending_tgz_gib": 2.522,
+    "day_12_11_and_12_10_tgz_deleted": true
+  },
+  "findings": [
+    {
+      "severity": "LOW_CODE_HYGIENE_ZERO_EMPIRICAL_LEAK",
+      "title": "holdout19.npz short keys ('b','y','g') silently skipped by stream_ingest_2mo.py:606-616",
+      "detail": "split_manifest.json recorded rows=0, new_unique_games=0, new_unique_boards=0 for /root/autodl-tmp/katago_r3/data/holdout19.npz because build_chronological_eval_splits() only checks standard keys ('binaryInputNCHWPacked','globalInputNC','globalTargetsNC'), whereas holdout19.npz stores compact keys ('b','y','g','p'). Empirically verified 0 game and 0 board overlaps against all 2,365,380 rows of day_2026-12-11 (plus sampled 12-10 chunks); recommend supporting ('b','y','g') fallback if older Sep-2026 archives are ever ingested.",
+      "empirical_impact_on_day_2026_12_11": {
+        "game_id_overlap": 0,
+        "board_hash_overlap": 0
+      }
+    },
+    {
+      "severity": "COSMETIC_MANIFEST_LOGGING",
+      "title": "day_2026-12-11/day_manifest.json logs pre-exclusion mtime_range & teacher_files/rows",
+      "detail": "In stream_ingest_2mo.py:714-720, min_mt/max_mt and teacher counters update before line 726's ex_g exclusion check, so day_2026-12-11/day_manifest.json displays the archive mtime_range [1796947201, 1797033599] even though all 2,500 held-out newest games (165,885 rows, mtime >= 1797028090) were cleanly excluded (35,652 + 1,000 + 1,500 = 38,152 exact)."
+    }
+  ]
+}

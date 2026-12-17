@@ -1,0 +1,372 @@
+{
+  "newest_date": "2026-12-11",
+  "oldest_date": "2026-10-13",
+  "num_days": 60,
+  "total_approx_gib": 91.813,
+  "total_approx_gb_dec": 98.583,
+  "mean_gib_per_day": 1.5302,
+  "min_gib": 0.7148,
+  "max_gib": 3.2,
+  "days": [
+    {
+      "date": "2026-12-11",
+      "filename": "2026-12-11npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-12-10",
+      "filename": "2026-12-10npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-12-09",
+      "filename": "2026-12-09npzs.tgz",
+      "index_size_str": "984M",
+      "approx_gib": 0.9609
+    },
+    {
+      "date": "2026-12-08",
+      "filename": "2026-12-08npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-12-07",
+      "filename": "2026-12-07npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-12-06",
+      "filename": "2026-12-06npzs.tgz",
+      "index_size_str": "1.1G",
+      "approx_gib": 1.1
+    },
+    {
+      "date": "2026-12-05",
+      "filename": "2026-12-05npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-12-04",
+      "filename": "2026-12-04npzs.tgz",
+      "index_size_str": "1.7G",
+      "approx_gib": 1.7
+    },
+    {
+      "date": "2026-12-03",
+      "filename": "2026-12-03npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-12-02",
+      "filename": "2026-12-02npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-12-01",
+      "filename": "2026-12-01npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-30",
+      "filename": "2026-11-30npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-29",
+      "filename": "2026-11-29npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-28",
+      "filename": "2026-11-28npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-27",
+      "filename": "2026-11-27npzs.tgz",
+      "index_size_str": "857M",
+      "approx_gib": 0.8369
+    },
+    {
+      "date": "2026-11-26",
+      "filename": "2026-11-26npzs.tgz",
+      "index_size_str": "732M",
+      "approx_gib": 0.7148
+    },
+    {
+      "date": "2026-11-25",
+      "filename": "2026-11-25npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-24",
+      "filename": "2026-11-24npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-23",
+      "filename": "2026-11-23npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-22",
+      "filename": "2026-11-22npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-21",
+      "filename": "2026-11-21npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-20",
+      "filename": "2026-11-20npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-19",
+      "filename": "2026-11-19npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-18",
+      "filename": "2026-11-18npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-17",
+      "filename": "2026-11-17npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-16",
+      "filename": "2026-11-16npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-15",
+      "filename": "2026-11-15npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-14",
+      "filename": "2026-11-14npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-13",
+      "filename": "2026-11-13npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-12",
+      "filename": "2026-11-12npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-11",
+      "filename": "2026-11-11npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-10",
+      "filename": "2026-11-10npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-09",
+      "filename": "2026-11-09npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-08",
+      "filename": "2026-11-08npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-07",
+      "filename": "2026-11-07npzs.tgz",
+      "index_size_str": "1.7G",
+      "approx_gib": 1.7
+    },
+    {
+      "date": "2026-11-06",
+      "filename": "2026-11-06npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-11-05",
+      "filename": "2026-11-05npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-11-04",
+      "filename": "2026-11-04npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-03",
+      "filename": "2026-11-03npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-11-02",
+      "filename": "2026-11-02npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-11-01",
+      "filename": "2026-11-01npzs.tgz",
+      "index_size_str": "1.2G",
+      "approx_gib": 1.2
+    },
+    {
+      "date": "2026-10-31",
+      "filename": "2026-10-31npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-10-30",
+      "filename": "2026-10-30npzs.tgz",
+      "index_size_str": "1.5G",
+      "approx_gib": 1.5
+    },
+    {
+      "date": "2026-10-29",
+      "filename": "2026-10-29npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-10-28",
+      "filename": "2026-10-28npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-10-27",
+      "filename": "2026-10-27npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-10-26",
+      "filename": "2026-10-26npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-10-25",
+      "filename": "2026-10-25npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-10-24",
+      "filename": "2026-10-24npzs.tgz",
+      "index_size_str": "1.3G",
+      "approx_gib": 1.3
+    },
+    {
+      "date": "2026-10-23",
+      "filename": "2026-10-23npzs.tgz",
+      "index_size_str": "1.2G",
+      "approx_gib": 1.2
+    },
+    {
+      "date": "2026-10-22",
+      "filename": "2026-10-22npzs.tgz",
+      "index_size_str": "1.2G",
+      "approx_gib": 1.2
+    },
+    {
+      "date": "2026-10-21",
+      "filename": "2026-10-21npzs.tgz",
+      "index_size_str": "2.5G",
+      "approx_gib": 2.5
+    },
+    {
+      "date": "2026-10-20",
+      "filename": "2026-10-20npzs.tgz",
+      "index_size_str": "2.4G",
+      "approx_gib": 2.4
+    },
+    {
+      "date": "2026-10-19",
+      "filename": "2026-10-19npzs.tgz",
+      "index_size_str": "1.7G",
+      "approx_gib": 1.7
+    },
+    {
+      "date": "2026-10-18",
+      "filename": "2026-10-18npzs.tgz",
+      "index_size_str": "1.4G",
+      "approx_gib": 1.4
+    },
+    {
+      "date": "2026-10-17",
+      "filename": "2026-10-17npzs.tgz",
+      "index_size_str": "1.6G",
+      "approx_gib": 1.6
+    },
+    {
+      "date": "2026-10-16",
+      "filename": "2026-10-16npzs.tgz",
+      "index_size_str": "2.1G",
+      "approx_gib": 2.1
+    },
+    {
+      "date": "2026-10-15",
+      "filename": "2026-10-15npzs.tgz",
+      "index_size_str": "3.1G",
+      "approx_gib": 3.1
+    },
+    {
+      "date": "2026-10-14",
+      "filename": "2026-10-14npzs.tgz",
+      "index_size_str": "3.2G",
+      "approx_gib": 3.2
+    },
+    {
+      "date": "2026-10-13",
+      "filename": "2026-10-13npzs.tgz",
+      "index_size_str": "3.1G",
+      "approx_gib": 3.1
+    }
+  ]
+}

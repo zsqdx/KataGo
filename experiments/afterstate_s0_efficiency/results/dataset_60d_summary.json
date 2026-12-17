@@ -1,0 +1,85 @@
+{
+  "num_days": 60,
+  "unverified_days": 0,
+  "date_range": [
+    "2026-10-13",
+    "2026-12-11"
+  ],
+  "total_chunks": 960,
+  "total_verified_train_rows": 144417037,
+  "total_unique_train_games": 2138382,
+  "excluded_game_rows": 165885,
+  "excluded_board_rows": 10,
+  "total_raw_opt_a_gib": 504.244,
+  "total_compressed_gib": 106.112,
+  "compression_ratio": 4.752,
+  "avg_bytes_per_row": 788.95,
+  "avg_q_vis_per_row": 30.784,
+  "total_q_transitions": 4445793575,
+  "remaining_tgz_files": [],
+  "remaining_part_files": [],
+  "eval": {
+    "split_manifest": "/root/autodl-tmp/katago_r3/data_2mo/split_manifest.json",
+    "dev_path": "/root/autodl-tmp/katago_r3/data_2mo/eval/dec2026_dev_8192.npz",
+    "dev_rows": 8192,
+    "holdout_path": "/root/autodl-tmp/katago_r3/data_2mo/eval/dec2026_holdout_16384.npz",
+    "holdout_rows": 16384
+  },
+  "teachers": [
+    {
+      "teacher": "kata1-tf3-b11c768-s12382M-d6533M",
+      "rows_19x19": 42142138,
+      "pct_rows": 29.147,
+      "games": 622293,
+      "num_days": 20,
+      "date_range": [
+        "2026-11-01",
+        "2026-11-20"
+      ]
+    },
+    {
+      "teacher": "kata1-tf3-b11c768-s12501M-d6467M",
+      "rows_19x19": 35451936,
+      "pct_rows": 24.52,
+      "games": 525140,
+      "num_days": 10,
+      "date_range": [
+        "2026-10-13",
+        "2026-10-22"
+      ]
+    },
+    {
+      "teacher": "kata1-tf3-b11c768-s12502M-d6619M",
+      "rows_19x19": 28072530,
+      "pct_rows": 19.416,
+      "games": 419034,
+      "num_days": 16,
+      "date_range": [
+        "2026-11-19",
+        "2026-12-04"
+      ]
+    },
+    {
+      "teacher": "kata1-tf3-b11c768-s11003M-d5973M-7gres",
+      "rows_19x19": 19545907,
+      "pct_rows": 13.519,
+      "games": 282777,
+      "num_days": 11,
+      "date_range": [
+        "2026-10-23",
+        "2026-11-02"
+      ]
+    },
+    {
+      "teacher": "kata1-tf3-b11c768-s12652M-d6659M",
+      "rows_19x19": 19370421,
+      "pct_rows": 13.397,
+      "games": 291667,
+      "num_days": 9,
+      "date_range": [
+        "2026-12-03",
+        "2026-12-11"
+      ]
+    }
+  ]
+}

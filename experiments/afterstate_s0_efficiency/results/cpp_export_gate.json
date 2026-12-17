@@ -1,0 +1,139 @@
+{
+  "holdout_npz": "/root/autodl-tmp/katago_r3/data/holdout19.npz",
+  "n_parity": 128,
+  "n_speed": 2048,
+  "models": {
+    "b10c384h6nbttflrs-fson-silu": {
+      "status": "PASS",
+      "bin_gz_mb": 38.89,
+      "export_sec": 13.62,
+      "version": 17,
+      "fp32_parity": {
+        "pol_logit_max_diff": 4.372745752334595e-05,
+        "pol_logit_mean_diff": 1.0743015081970952e-05,
+        "pol_prob_max_diff": 1.1897645890712738e-07,
+        "val_logit_max_diff": 3.906339406967163e-05,
+        "val_prob_max_diff": 1.2665987014770508e-05,
+        "sc_max_diff": 0.000783085823059082,
+        "own_max_diff": 4.76837158203125e-05
+      },
+      "cpp_fp16": {
+        "fp16_b256_evals_per_sec_e2e": 4465.7,
+        "fp16_b256_evals_per_sec_gpu": 4465.7,
+        "fp16_pol_logit_max_diff": 0.000251,
+        "fp16_val_logit_max_diff": 0.000124,
+        "fp16_sc_max_diff": 0.001484,
+        "fp16_own_max_diff": 0.000178
+      },
+      "cpp_meta": {
+        "raw_ready": "READY version=17 params=10545753 outScale=1 scMul=20",
+        "version": 17,
+        "params": 10545753,
+        "outScale": 1,
+        "scMul": 20
+      }
+    },
+    "b10c384h6nbttflrs-fson-silu-rnh": {
+      "status": "PASS",
+      "bin_gz_mb": 38.89,
+      "export_sec": 15.02,
+      "version": 17,
+      "fp32_parity": {
+        "pol_logit_max_diff": 0.0002720355987548828,
+        "pol_logit_mean_diff": 4.631943738786504e-05,
+        "pol_prob_max_diff": 5.648471415042877e-07,
+        "val_logit_max_diff": 0.00036972761154174805,
+        "val_prob_max_diff": 9.676814079284668e-05,
+        "sc_max_diff": 0.004655361175537109,
+        "own_max_diff": 0.00021177716553211212
+      },
+      "cpp_fp16": {
+        "fp16_b256_evals_per_sec_e2e": 4473.8,
+        "fp16_b256_evals_per_sec_gpu": 4473.8,
+        "fp16_pol_logit_max_diff": 0.001246,
+        "fp16_val_logit_max_diff": 0.000725,
+        "fp16_sc_max_diff": 0.012729,
+        "fp16_own_max_diff": 0.00108
+      },
+      "cpp_meta": {
+        "raw_ready": "READY version=17 params=10545753 outScale=1 scMul=20",
+        "version": 17,
+        "params": 10545753,
+        "outScale": 1,
+        "scMul": 20
+      }
+    },
+    "b10c512h8nbt3tflrs-fson-silu": {
+      "status": "PASS",
+      "bin_gz_mb": 104.46,
+      "export_sec": 19.13,
+      "version": 17,
+      "fp32_parity": {
+        "pol_logit_max_diff": 5.673058331012726e-05,
+        "pol_logit_mean_diff": 8.960525519796647e-06,
+        "pol_prob_max_diff": 1.0570511221885681e-07,
+        "val_logit_max_diff": 5.041062831878662e-05,
+        "val_prob_max_diff": 1.0848045349121094e-05,
+        "sc_max_diff": 0.0007715225219726562,
+        "own_max_diff": 4.6022236347198486e-05
+      },
+      "cpp_fp16": {
+        "fp16_b256_evals_per_sec_e2e": 2756.7,
+        "fp16_b256_evals_per_sec_gpu": 2756.7,
+        "fp16_pol_logit_max_diff": 0.000247,
+        "fp16_val_logit_max_diff": 0.000149,
+        "fp16_sc_max_diff": 0.002992,
+        "fp16_own_max_diff": 0.000232
+      },
+      "cpp_meta": {
+        "raw_ready": "READY version=17 params=28537801 outScale=1 scMul=20",
+        "version": 17,
+        "params": 28537801,
+        "outScale": 1,
+        "scMul": 20
+      }
+    },
+    "b10c512h8nbt3tflrs-fson-silu-rnh": {
+      "status": "PASS",
+      "bin_gz_mb": 104.46,
+      "export_sec": 21.9,
+      "version": 17,
+      "fp32_parity": {
+        "pol_logit_max_diff": 0.0003316625952720642,
+        "pol_logit_mean_diff": 6.009173739585094e-05,
+        "pol_prob_max_diff": 6.686896085739136e-07,
+        "val_logit_max_diff": 0.00025594234466552734,
+        "val_prob_max_diff": 7.030367851257324e-05,
+        "sc_max_diff": 0.0067195892333984375,
+        "own_max_diff": 0.00021128356456756592
+      },
+      "cpp_fp16": {
+        "fp16_b256_evals_per_sec_e2e": 2772.3,
+        "fp16_b256_evals_per_sec_gpu": 2772.3,
+        "fp16_pol_logit_max_diff": 0.001265,
+        "fp16_val_logit_max_diff": 0.000603,
+        "fp16_sc_max_diff": 0.011349,
+        "fp16_own_max_diff": 0.001193
+      },
+      "cpp_meta": {
+        "raw_ready": "READY version=17 params=28537801 outScale=1 scMul=20",
+        "version": 17,
+        "params": 28537801,
+        "outScale": 1,
+        "scMul": 20
+      }
+    }
+  },
+  "ref_baseline": {
+    "path": "/root/autodl-tmp/katago_r3/baselines/kata1-tf2-b10c384-s2941M-d5872M.bin.gz",
+    "fp16_b256_evals_per_sec_gpu": 5099.6,
+    "fp16_b256_evals_per_sec_e2e": 5099.6,
+    "cpp_meta": {
+      "raw_ready": "READY version=17 params=10545753 outScale=1 scMul=20",
+      "version": 17,
+      "params": 10545753,
+      "outScale": 1,
+      "scMul": 20
+    }
+  }
+}
