@@ -25,24 +25,37 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import datetime
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import queue
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import urllib.request
 import zipfile
 from typing import Any
 
 import numpy as np
 from isal import igzip, isal_zlib
 import zstandard as zstd
+
+try:
+    from zlib_ng import zlib_ng as _zlib_ng
+except ImportError:
+    _zlib_ng = None
+
+BASE_URL = "https://katagoarchive.org/kata1/trainingdata"
+INDEX_URL = f"{BASE_URL}/index.html"
 
 FRAME_MAGIC = b"KZF1"
 GLOBAL_TARGETS_CHANNELS = 80
@@ -131,8 +144,14 @@ def normalize_npz_arrays(arrs: dict[str, np.ndarray]) -> list[np.ndarray] | None
     return res
 
 
-def write_npz_isal(path: str | Path, arrays: dict[str, np.ndarray], level: int = 2) -> None:
-    """Write a 100% RFC-1951/PKZIP standard ZIP_DEFLATED .npz using AVX-512 isal_zlib."""
+def write_npz_isal(
+    path: str | Path,
+    arrays: dict[str, np.ndarray],
+    level: int = 2,
+    compressor: str = "isal",
+) -> None:
+    """Write a 100% RFC-1951/PKZIP standard ZIP_DEFLATED .npz using AVX-512 isal_zlib or zlib-ng."""
+    zmod = _zlib_ng if (compressor == "zlib-ng" and _zlib_ng is not None) else isal_zlib
     entries: list[tuple[bytes, int, int, int, int]] = []
     offset = 0
     with open(path, "wb", buffering=4 * 1024 * 1024) as f:
@@ -150,7 +169,7 @@ def write_npz_isal(path: str | Path, arrays: dict[str, np.ndarray], level: int =
             crc = isal_zlib.crc32(hdr_bytes, 0)
             crc = isal_zlib.crc32(data_mv, crc) & 0xFFFFFFFF
 
-            comp = isal_zlib.compressobj(level, isal_zlib.DEFLATED, -15)
+            comp = zmod.compressobj(level, zmod.DEFLATED, -15)
             c1 = comp.compress(hdr_bytes)
             c2 = comp.compress(data_mv)
             c3 = comp.flush()
@@ -274,7 +293,9 @@ def flush_buffer_to_buckets(
     return n
 
 
-def scatter_one_day_worker(args: tuple[str, str, str, str, int, int, int, float, set[str] | None]) -> dict[str, Any]:
+def scatter_one_day_worker(
+    args: tuple[str, str, str, str, int, int, int, float, set[str] | None, int, bool]
+) -> dict[str, Any]:
     (
         date_str,
         tgz_path_str,
@@ -285,6 +306,8 @@ def scatter_one_day_worker(args: tuple[str, str, str, str, int, int, int, float,
         flush_rows,
         val_frac,
         exclude_basenames,
+        zstd_level,
+        delete_tgz_after,
     ) = args
 
     bucket_root = Path(bucket_root_str)
@@ -293,6 +316,8 @@ def scatter_one_day_worker(args: tuple[str, str, str, str, int, int, int, float,
         try:
             m = json.loads(done_marker.read_text())
             if m.get("verified"):
+                if delete_tgz_after and os.path.isfile(tgz_path_str):
+                    os.unlink(tgz_path_str)
                 return m
         except Exception:
             pass
@@ -309,7 +334,7 @@ def scatter_one_day_worker(args: tuple[str, str, str, str, int, int, int, float,
 
     t0 = time.perf_counter()
     rng = np.random.default_rng(int.from_bytes(os.urandom(8), "little"))
-    cctx = zstd.ZstdCompressor(level=1)
+    cctx = zstd.ZstdCompressor(level=zstd_level)
 
     train_buf: list[list[np.ndarray]] = [[] for _ in SCHEMA]
     val_buf: list[list[np.ndarray]] = [[] for _ in SCHEMA]
@@ -418,6 +443,8 @@ def scatter_one_day_worker(args: tuple[str, str, str, str, int, int, int, float,
     tmp_m = done_marker.with_suffix(".json.tmp")
     tmp_m.write_text(json.dumps(manifest), encoding="utf8")
     os.replace(tmp_m, done_marker)
+    if delete_tgz_after and os.path.isfile(tgz_path_str):
+        os.unlink(tgz_path_str)
     return manifest
 
 
@@ -518,8 +545,8 @@ def extract_chronological_holdout_from_tgz(
     return excl_set, info
 
 
-def merge_one_bucket_worker(args: tuple[int, str, str, str, int, int, bool]) -> list[tuple[str, int]]:
-    bucket_idx, bucket_dir_str, out_dir_str, file_prefix, target_rows_per_file, isal_level, delete_bucket = args
+def merge_one_bucket_worker(args: tuple[int, str, str, str, int, int, str, bool]) -> list[tuple[str, int]]:
+    bucket_idx, bucket_dir_str, out_dir_str, file_prefix, target_rows_per_file, comp_level, out_comp, delete_bucket = args
     bucket_dir = Path(bucket_dir_str)
     out_dir = Path(out_dir_str)
     zst_files = sorted(bucket_dir.glob("*.zst"))
@@ -586,7 +613,7 @@ def merge_one_bucket_worker(args: tuple[int, str, str, str, int, int, bool]) -> 
         out_name = f"{file_prefix}{bucket_idx:04d}_{k:02d}.npz"
         out_path = out_dir / out_name
         chunk_dict = {KEY_NAMES[i]: arrs[i][idx] for i in range(len(SCHEMA))}
-        write_npz_isal(out_path, chunk_dict, level=isal_level)
+        write_npz_isal(out_path, chunk_dict, level=comp_level, compressor=out_comp)
         out_path.with_suffix(".json").write_text(json.dumps({"num_rows": int(e - s)}), encoding="utf8")
         written.append((out_name, int(e - s)))
 
@@ -619,10 +646,69 @@ def verify_sample_npz_files(npz_dir: Path, n_check: int = 5) -> None:
     print(f"[VERIFY OK] {checked} sampled .npz files in {npz_dir.name}/ passed CRC + vanilla np.load schema check", flush=True)
 
 
+def discover_days_from_index(start_date: str) -> list[dict[str, Any]]:
+    req = urllib.request.Request(INDEX_URL, headers={"User-Agent": "Mozilla/5.0"})
+    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore").replace("&nbsp;", " ")
+    matches = re.findall(r"\[\s*([0-9.]+[KMGT]?)\]\s*<a href=\"\./(\d{4}-\d{2}-\d{2})npzs\.tgz\"", html)
+    if not matches:
+        raise RuntimeError(f"Failed to parse archive list from {INDEX_URL}")
+    days: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sz_s, d in matches:
+        if d < start_date or d in seen:
+            continue
+        seen.add(d)
+        u = sz_s.strip().upper()
+        if u.endswith("G"):
+            gib = float(u[:-1])
+        elif u.endswith("M"):
+            gib = float(u[:-1]) / 1024.0
+        else:
+            gib = 0.5
+        days.append({"date": d, "filename": f"{d}npzs.tgz", "approx_gib": gib})
+    days.sort(key=lambda x: x["date"])
+    return days
+
+
+def download_single_tgz(dm: dict[str, Any], raw_dir: Path) -> Path:
+    fn = dm["filename"]
+    out_p = raw_dir / fn
+    part_p = raw_dir / f"{fn}.part"
+    min_ok = max(20_000_000, int(dm.get("approx_gib", 0.5) * 0.65 * (1024 ** 3)))
+    if out_p.is_file() and out_p.stat().st_size >= min_ok:
+        return out_p
+    url = f"{BASE_URL}/{fn}"
+    for attempt in range(20):
+        cmd = [
+            "curl", "-fL", "-sS", "-C", "-",
+            "--connect-timeout", "25",
+            "--speed-time", "60",
+            "--speed-limit", "8000",
+            "-A", "Mozilla/5.0",
+            "-w", "%{http_code}",
+            "-o", str(part_p),
+            url,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        code = res.stdout.strip()
+        if res.returncode == 0 and code in ("200", "206") and part_p.is_file() and part_p.stat().st_size >= min_ok:
+            os.replace(part_p, out_p)
+            return out_p
+        if code == "416" and part_p.is_file() and part_p.stat().st_size >= min_ok:
+            os.replace(part_p, out_p)
+            return out_p
+        if code not in ("200", "206", "429", "500", "502", "503", "504") and part_p.is_file() and part_p.stat().st_size < 10_000_000:
+            part_p.unlink(missing_ok=True)
+        wait = min(120, 10 * (attempt + 1)) if code in ("429", "500", "502", "503", "504") else min(60, 6 * (attempt + 1))
+        print(f"  [DL RETRY {attempt+1}/20] {fn} HTTP={code} rc={res.returncode} backoff={wait}s", flush=True)
+        time.sleep(wait)
+    raise RuntimeError(f"Failed downloading {fn} after 20 retries")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Ultra-fast streaming tf3 extract + global shuffle")
     ap.add_argument("--raw-dir", type=Path, required=True, help="Directory containing YYYY-MM-DDnpzs.tgz")
-    ap.add_argument("--bucket-dir", type=Path, required=True, help="Intermediate zstd-1 bucket scratch dir")
+    ap.add_argument("--bucket-dir", type=Path, required=True, help="Intermediate zstd bucket scratch dir")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output shuffled dataset dir (train/, val/, eval/)")
     ap.add_argument("--teacher-filter", type=str, default="kata1-tf3-")
     ap.add_argument("--num-train-buckets", type=int, default=1536)
@@ -631,11 +717,17 @@ def main() -> None:
     ap.add_argument("--flush-rows", type=int, default=262144)
     ap.add_argument("--val-frac", type=float, default=0.01)
     ap.add_argument("--holdout-files", type=int, default=2500)
-    ap.add_argument("--isal-level", type=int, default=2)
+    ap.add_argument("--zstd-level", type=int, default=1)
+    ap.add_argument("--out-compressor", type=str, default="isal", choices=["isal", "zlib-ng"])
+    ap.add_argument("--isal-level", type=int, default=2, help="Compression level for isal (1-3) or zlib-ng (1-6)")
     ap.add_argument("--phase1-workers", type=int, default=20)
     ap.add_argument("--phase2-workers", type=int, default=20)
     ap.add_argument("--exclude-date", type=str, default=None, help="Optional date to skip in --phase1-only incremental mode")
     ap.add_argument("--phase1-only", action="store_true", help="Only run Phase 1 scatter on currently completed .tgz files")
+    ap.add_argument("--stream-download", action="store_true", help="Stream-download from katagoarchive.org, scatter immediately, and delete each .tgz to cap disk usage")
+    ap.add_argument("--start-date", type=str, default="2026-08-25")
+    ap.add_argument("--dl-concurrency", type=int, default=6)
+    ap.add_argument("--delete-tgz-after-scatter", action="store_true")
     ap.add_argument("--delete-buckets-after-merge", action="store_true")
     ap.add_argument("--gcs-upload-prefix", type=str, default=None, help="Optional gs://<bucket>/<subdir> to rsync final out-dir")
     args = ap.parse_args()
@@ -644,6 +736,7 @@ def main() -> None:
     raw_dir = args.raw_dir.resolve()
     bucket_dir = args.bucket_dir.resolve()
     out_dir = args.out_dir.resolve()
+    raw_dir.mkdir(parents=True, exist_ok=True)
 
     # Pre-create bucket subdirectories once
     (bucket_dir / "_manifests").mkdir(parents=True, exist_ok=True)
@@ -652,66 +745,174 @@ def main() -> None:
     for b in range(args.num_val_buckets):
         (bucket_dir / f"v{b:04d}").mkdir(exist_ok=True)
 
-    tgz_files = sorted(raw_dir.glob("????-??-??npzs.tgz"))
-    if not tgz_files:
-        raise RuntimeError(f"No *npzs.tgz files found in {raw_dir}")
-
-    newest_tgz = tgz_files[-1]
-    newest_date = newest_tgz.name[:10]
-
     holdout_info: dict[str, Any] | None = None
     newest_exclude_set: set[str] | None = None
-    if not args.phase1_only:
-        newest_exclude_set, holdout_info = extract_chronological_holdout_from_tgz(
-            newest_tgz=newest_tgz,
-            eval_dir=out_dir / "eval",
-            teacher_filter=args.teacher_filter,
-            holdout_files_count=args.holdout_files,
-        )
-
-    # Build Phase 1 jobs
-    jobs = []
-    for tgz_p in tgz_files:
-        d = tgz_p.name[:10]
-        if args.exclude_date and d == args.exclude_date:
-            continue
-        excl = newest_exclude_set if (not args.phase1_only and d == newest_date) else None
-        jobs.append((
-            d,
-            str(tgz_p),
-            str(bucket_dir),
-            args.teacher_filter,
-            args.num_train_buckets,
-            args.num_val_buckets,
-            args.flush_rows,
-            args.val_frac,
-            excl,
-        ))
-
-    print(
-        f"[PHASE 1] Scattering {len(jobs)} days ({jobs[0][0]} .. {jobs[-1][0]}) -> "
-        f"{args.num_train_buckets} train + {args.num_val_buckets} val zstd-1 buckets "
-        f"with {args.phase1_workers} workers | free={free_gib(bucket_dir):.1f} GiB",
-        flush=True,
-    )
-    t_p1 = time.perf_counter()
     manifests: list[dict[str, Any]] = []
-    done_rows = 0
-    with ProcessPoolExecutor(max_workers=args.phase1_workers) as pool:
-        futs = {pool.submit(scatter_one_day_worker, job): job[0] for job in jobs}
-        for i, fut in enumerate(as_completed(futs), 1):
-            m = fut.result()
-            manifests.append(m)
-            day_rows = m["train_rows"] + m["val_rows"]
-            done_rows += day_rows
-            if i % 10 == 0 or i == len(jobs) or i <= 3:
-                dt_now = max(0.1, time.perf_counter() - t_p1)
-                print(
-                    f"  [P1 {i:03d}/{len(jobs):03d}] {m['date']}: train={m['train_rows']:,} val={m['val_rows']:,} "
-                    f"bad={m['bad_files']} ({m['wall_sec']}s) | cum={done_rows:,} rows "
-                    f"({done_rows/dt_now/1e6:.2f}M rows/s) | free={free_gib(bucket_dir):.1f} GiB",
-                    flush=True,
-                )
+    t_p1 = time.perf_counter()
+
+    if args.stream_download:
+        days = discover_days_from_index(args.start_date)
+        newest_dm = days[-1]
+        newest_date = newest_dm["date"]
+        print(
+            f"[STREAM PLAN] {len(days)} days ({days[0]['date']} .. {newest_date}), "
+            f"approx {sum(x['approx_gib'] for x in days):.1f} GiB .tgz | "
+            f"zstd L{args.zstd_level} -> {args.out_compressor} L{args.isal_level} | "
+            f"val_frac={args.val_frac} | free={free_gib(bucket_dir):.1f} GiB",
+            flush=True,
+        )
+        # Step A: download newest day first to build chronological zero-leakage holdout immediately
+        newest_manifest_p = bucket_dir / "_manifests" / f"{newest_date}.json"
+        if not newest_manifest_p.is_file() or not (out_dir / "eval" / "holdout_manifest.json").is_file():
+            newest_tgz = download_single_tgz(newest_dm, raw_dir)
+            newest_exclude_set, holdout_info = extract_chronological_holdout_from_tgz(
+                newest_tgz=newest_tgz,
+                eval_dir=out_dir / "eval",
+                teacher_filter=args.teacher_filter,
+                holdout_files_count=args.holdout_files,
+            )
+        else:
+            holdout_info = json.loads((out_dir / "eval" / "holdout_manifest.json").read_text())
+            newest_exclude_set = set(
+                ln.strip() for ln in (out_dir / "eval" / "holdout_exclude_basenames.txt").read_text().splitlines() if ln.strip()
+            )
+
+        # Step B: stream-download remaining days with bounded pending .tgz count -> immediate P1 scatter -> unlink .tgz!
+        todo_days: list[dict[str, Any]] = []
+        done_rows = 0
+        for dm in days:
+            mp = bucket_dir / "_manifests" / f"{dm['date']}.json"
+            if mp.is_file():
+                try:
+                    m = json.loads(mp.read_text())
+                    if m.get("verified"):
+                        manifests.append(m)
+                        done_rows += m["train_rows"] + m["val_rows"]
+                        continue
+                except Exception:
+                    pass
+            todo_days.append(dm)
+
+        print(f"[STREAM P1] already_done={len(manifests)} days ({done_rows:,} rows) | todo={len(todo_days)} days", flush=True)
+        if todo_days:
+            dl_sem = threading.Semaphore(args.dl_concurrency + 4)
+            futs_lock = threading.Lock()
+            scatter_futs: list[Any] = []
+            dl_errors: list[str] = []
+
+            with ProcessPoolExecutor(max_workers=args.phase1_workers) as proc_pool:
+                def dl_and_submit(idx_dm: tuple[int, dict[str, Any]]) -> None:
+                    idx, dm = idx_dm
+                    if idx < args.dl_concurrency:
+                        time.sleep(idx * 2.0)
+                    dl_sem.acquire()
+                    try:
+                        t_dl = time.perf_counter()
+                        tgz_p = download_single_tgz(dm, raw_dir)
+                        sz_gb = tgz_p.stat().st_size / 1e9
+                        print(
+                            f"  [DL] {dm['filename']} ({sz_gb:.2f} GB in {time.perf_counter()-t_dl:.1f}s) | free={free_gib(bucket_dir):.1f} GiB",
+                            flush=True,
+                        )
+                        excl = newest_exclude_set if dm["date"] == newest_date else None
+                        job = (
+                            dm["date"],
+                            str(tgz_p),
+                            str(bucket_dir),
+                            args.teacher_filter,
+                            args.num_train_buckets,
+                            args.num_val_buckets,
+                            args.flush_rows,
+                            args.val_frac,
+                            excl,
+                            args.zstd_level,
+                            True,  # always delete .tgz right after scatter in stream mode!
+                        )
+                        fut = proc_pool.submit(scatter_one_day_worker, job)
+                        fut.add_done_callback(lambda _f: dl_sem.release())
+                        with futs_lock:
+                            scatter_futs.append(fut)
+                    except Exception as e:
+                        dl_sem.release()
+                        with futs_lock:
+                            dl_errors.append(f"{dm['date']}: {e}")
+
+                with ThreadPoolExecutor(max_workers=args.dl_concurrency) as dl_pool:
+                    list(dl_pool.map(dl_and_submit, enumerate(todo_days)))
+
+                if dl_errors:
+                    raise RuntimeError(f"Download errors: {dl_errors}")
+
+                for i, fut in enumerate(as_completed(scatter_futs), 1):
+                    m = fut.result()
+                    manifests.append(m)
+                    done_rows += m["train_rows"] + m["val_rows"]
+                    if i % 5 == 0 or i == len(scatter_futs) or i <= 2:
+                        dt_now = max(0.1, time.perf_counter() - t_p1)
+                        print(
+                            f"  [STREAM P1 {len(manifests):03d}/{len(days):03d}] {m['date']}: "
+                            f"train={m['train_rows']:,} val={m['val_rows']:,} bad={m['bad_files']} ({m['wall_sec']}s) | "
+                            f"cum={done_rows:,} rows | free={free_gib(bucket_dir):.1f} GiB",
+                            flush=True,
+                        )
+    else:
+        tgz_files = sorted(raw_dir.glob("????-??-??npzs.tgz"))
+        if not tgz_files:
+            raise RuntimeError(f"No *npzs.tgz files found in {raw_dir}")
+
+        newest_tgz = tgz_files[-1]
+        newest_date = newest_tgz.name[:10]
+
+        if not args.phase1_only:
+            newest_exclude_set, holdout_info = extract_chronological_holdout_from_tgz(
+                newest_tgz=newest_tgz,
+                eval_dir=out_dir / "eval",
+                teacher_filter=args.teacher_filter,
+                holdout_files_count=args.holdout_files,
+            )
+
+        jobs = []
+        for tgz_p in tgz_files:
+            d = tgz_p.name[:10]
+            if args.exclude_date and d == args.exclude_date:
+                continue
+            excl = newest_exclude_set if (not args.phase1_only and d == newest_date) else None
+            jobs.append((
+                d,
+                str(tgz_p),
+                str(bucket_dir),
+                args.teacher_filter,
+                args.num_train_buckets,
+                args.num_val_buckets,
+                args.flush_rows,
+                args.val_frac,
+                excl,
+                args.zstd_level,
+                args.delete_tgz_after_scatter,
+            ))
+
+        print(
+            f"[PHASE 1] Scattering {len(jobs)} days ({jobs[0][0]} .. {jobs[-1][0]}) -> "
+            f"{args.num_train_buckets} train + {args.num_val_buckets} val zstd-{args.zstd_level} buckets "
+            f"with {args.phase1_workers} workers | free={free_gib(bucket_dir):.1f} GiB",
+            flush=True,
+        )
+        done_rows = 0
+        with ProcessPoolExecutor(max_workers=args.phase1_workers) as pool:
+            futs = {pool.submit(scatter_one_day_worker, job): job[0] for job in jobs}
+            for i, fut in enumerate(as_completed(futs), 1):
+                m = fut.result()
+                manifests.append(m)
+                day_rows = m["train_rows"] + m["val_rows"]
+                done_rows += day_rows
+                if i % 10 == 0 or i == len(jobs) or i <= 3:
+                    dt_now = max(0.1, time.perf_counter() - t_p1)
+                    print(
+                        f"  [P1 {i:03d}/{len(jobs):03d}] {m['date']}: train={m['train_rows']:,} val={m['val_rows']:,} "
+                        f"bad={m['bad_files']} ({m['wall_sec']}s) | cum={done_rows:,} rows "
+                        f"({done_rows/dt_now/1e6:.2f}M rows/s) | free={free_gib(bucket_dir):.1f} GiB",
+                        flush=True,
+                    )
 
     dt_p1 = round(time.perf_counter() - t_p1, 1)
     print(f"[PHASE 1 DONE] {len(manifests)} days, {done_rows:,} rows scattered in {dt_p1}s ({done_rows/max(0.1, dt_p1)/1e6:.2f}M rows/s)", flush=True)
@@ -719,7 +920,7 @@ def main() -> None:
     if args.phase1_only:
         return
 
-    # Phase 2: Merge val & train buckets into official isal_zlib .npz shards
+    # Phase 2: Merge val & train buckets into official .npz shards
     val_dir = out_dir / "val"
     train_dir = out_dir / "train"
     for d in (val_dir, train_dir):
@@ -737,6 +938,7 @@ def main() -> None:
                 file_prefix,
                 args.target_rows_per_file,
                 args.isal_level,
+                args.out_compressor,
                 args.delete_buckets_after_merge,
             )
             for b in range(num_buckets)
