@@ -593,6 +593,7 @@ def main() -> None:
     ap.add_argument("--holdout-files", type=int, default=2500)
     ap.add_argument("--min-free-gib", type=float, default=80.0)
     ap.add_argument("--delete-local-tgz-after-extract", action="store_true")
+    ap.add_argument("--download-only", action="store_true", help="Exit after Stage 2 download + GCS raw_tgz mirror")
     ap.add_argument("--skip-download", action="store_true")
     ap.add_argument("--skip-shuffle", action="store_true")
     ap.add_argument("--skip-gcs-upload", action="store_true")
@@ -634,6 +635,9 @@ def main() -> None:
         if failed:
             print(f"[ERROR] Failed downloading {len(failed)} days: {failed}", flush=True)
             sys.exit(1)
+    if args.download_only:
+        print("[DOWNLOAD ONLY DONE] All raw .tgz downloaded and mirrored to GCS.", flush=True)
+        return
 
     # Stage 3: Parallel extract of strictly kata1-tf3-* npz files + summary.json
     extracted_dir.mkdir(parents=True, exist_ok=True)
