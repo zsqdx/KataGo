@@ -1907,6 +1907,7 @@ base_config_of_name = {
     "b16c256h8tfrs": b16c256h8tfrs,
     "b22c192h6tfrs": b22c192h6tfrs,
     "b10c384h6nbttflrs": b10c384h6nbttflrs,
+    "b10c384h6nbttflrsqkn": {**b10c384h6nbttflrs, "attention_qk_norm": True},
 
     # b28c512nbt-comparable transformers
     "b21c384h12tfrs": b21c384h12tfrs,
