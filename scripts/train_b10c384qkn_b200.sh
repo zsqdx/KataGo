@@ -100,7 +100,7 @@ python3 -u train.py \
   -sub-epochs 1 \
   -max-val-samples 65536 \
   -swa-period-samples 500000 \
-  -swa-scale 16000000 \
+  -swa-scale 32 \
   -epochs-per-export 10 \
   -max-training-samples "${MAX_TRAINING_SAMPLES}" \
   "$@" 2>&1 | tee -a "${TRAIN_DIR}/train_stdout.log"

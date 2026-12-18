@@ -468,6 +468,8 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                 group["eps"] = group.get("eps", adam_eps)
                 group["weight_decay"] = group.get("weight_decay", 0)
         super().__init__(param_groups, dict())
+        self.use_fused_aux_adam = _env_flag("KATAGO_MUON_FUSED_AUX_ADAM", default=True)
+        self._fused_adam_step_cache = {}
 
     def load_state_dict(self, state_dict):
         """Load optimizer state, but drop it with a warning if the saved per-parameter tensors do
@@ -502,6 +504,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                     )
                     return
         super().load_state_dict(state_dict)
+        self._fused_adam_step_cache.clear()
 
     def set_weight_decay_floor_norms(self, floor_norms):
         """Set per-parameter weight decay floors, a dict from parameter to floor norm (see
@@ -629,7 +632,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         m, n = matrix_shape
         return (0.1825 if self.use_polar_express else 0.2) * max(m, n)**0.5
 
-    def _apply_muon_updates(self, group, params, updates, chunk_size=64):
+    def _apply_muon_updates(self, group, params, updates, chunk_size=128):
         """Apply weight decay and the scaled update for `params` given their bf16 orthogonalized
         `updates` (same shapes as the params), matching the arithmetic of _step_muon_params_batched:
         scaled = update.to(p.dtype) * scale, then _apply_updates_with_weight_decay.
@@ -857,8 +860,44 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
 
         beta1, beta2 = group["betas"]
         adam_lr = group["lr"]
+        wd = group["weight_decay"]
         for step, entries in entries_by_step.items():
             params, grads, exp_avgs, exp_avg_sqs = map(list, zip(*entries))
+            if (
+                self.use_fused_aux_adam
+                and wd == 0.0
+                and params[0].is_cuda
+                and hasattr(torch, "_fused_adam_")
+                and all(p.is_cuda and p.dtype == torch.float32 and g.dtype == torch.float32 for p, g in zip(params, grads))
+            ):
+                dev = params[0].device
+                cached = self._fused_adam_step_cache.get(dev)
+                if cached is not None and cached[0] == step:
+                    step_t = cached[1]
+                elif cached is not None and cached[0] + 1 == step:
+                    step_t = cached[1]
+                    step_t.add_(1.0)
+                    self._fused_adam_step_cache[dev] = (step, step_t)
+                else:
+                    step_t = torch.tensor(float(step), dtype=torch.float32, device=dev)
+                    self._fused_adam_step_cache[dev] = (step, step_t)
+                state_steps = [step_t] * len(params)
+                torch._fused_adam_(
+                    params,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    [],
+                    state_steps,
+                    amsgrad=False,
+                    lr=float(adam_lr),
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    weight_decay=0.0,
+                    eps=float(group["eps"]),
+                    maximize=False,
+                )
+                continue
             torch._foreach_lerp_(exp_avgs, grads, 1 - beta1)
             grads_sq = torch._foreach_mul(grads, grads)
             torch._foreach_lerp_(exp_avg_sqs, grads_sq, 1 - beta2)
@@ -873,7 +912,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
             # The bias correction is applied through the step size, so the weight decay is scaled
             # up by the same factor to keep the decay per step at adam_lr * weight_decay.
             self._apply_updates_with_weight_decay(
-                params, updates, adam_lr / bias_correction1, group["weight_decay"] * bias_correction1
+                params, updates, adam_lr / bias_correction1, wd * bias_correction1
             )
 
 
@@ -1099,7 +1138,7 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
             lambda param: param.detach(),
         )
 
-    def _synchronize_muon_updates(self, updates, owned_params):
+    def _synchronize_muon_updates(self, updates, owned_params, overlapped_fn=None):
         """Fill `updates` (param -> bf16 update, with every parameter in `owned_params` present on
         entry) for every Muon parameter by all-gathering the owned updates."""
         if self._muon_update_layouts is None:
@@ -1115,13 +1154,15 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
         self._all_gather_over_layouts(
             self._muon_update_layouts,
             lambda param: updates[param],
+            overlapped_fn=overlapped_fn,
         )
 
-    def _all_gather_over_layouts(self, layouts, tensor_of_param):
+    def _all_gather_over_layouts(self, layouts, tensor_of_param, overlapped_fn=None):
         """Bucketed all-gather: each rank sends its owned slices of tensor_of_param(param) and
         writes the other ranks' slices into its copies of their parameters' tensors."""
         rank = dist.get_rank()
         world_size = dist.get_world_size()
+        ran_overlapped = False
         for layout in layouts:
             for bucket in layout.buckets:
                 collective_numel = bucket.collective_numel
@@ -1144,7 +1185,13 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
                     send[owner_numel:].zero_()
 
                 gathered = layout.gathered_buffer[:world_size * collective_numel]
-                dist.all_gather_into_tensor(gathered, send)
+                if overlapped_fn is not None and not ran_overlapped:
+                    work = dist.all_gather_into_tensor(gathered, send, async_op=True)
+                    overlapped_fn()
+                    ran_overlapped = True
+                    work.wait()
+                else:
+                    dist.all_gather_into_tensor(gathered, send)
                 gathered_by_owner = gathered.view(world_size, collective_numel)
 
                 destination_parts = []
@@ -1163,6 +1210,8 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
                         )
                 if len(destination_parts) > 0:
                     torch._foreach_copy_(destination_parts, source_parts)
+        if overlapped_fn is not None and not ran_overlapped:
+            overlapped_fn()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1176,6 +1225,7 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
         world_size = dist.get_world_size()
         deferred_updates = {} if self.gather_bf16_updates else None
         owned_params = set()
+        adam_groups = []
         for group in self.param_groups:
             if group["use_muon"]:
                 # Round-robin ownership matching the historical layout. All
@@ -1188,17 +1238,22 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
                 else:
                     self._step_muon_group(group, param_indices)
             else:
+                adam_groups.append(group)
+
+        def _run_adam_groups():
+            for group in adam_groups:
                 self._step_adam_group(group)
 
         if deferred_updates is not None:
-            # Share the bf16 orthogonalized updates, then every rank applies the identical
-            # fp32 arithmetic to every Muon parameter.
-            self._synchronize_muon_updates(deferred_updates, owned_params)
+            # Overlap AuxAdam parameter updates with the async bf16 all-gather collective,
+            # then every rank applies the identical fp32 arithmetic to every Muon parameter.
+            self._synchronize_muon_updates(deferred_updates, owned_params, overlapped_fn=_run_adam_groups)
             for group in self.param_groups:
                 if group["use_muon"] and len(group["params"]) > 0:
                     params = list(group["params"])
                     self._apply_muon_updates(group, params, [deferred_updates[p] for p in params])
         else:
+            _run_adam_groups()
             self._synchronize_muon_parameters()
 
         return loss

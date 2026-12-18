@@ -1,6 +1,9 @@
+import ast
 import contextlib
 import logging
 import os
+import struct
+import zipfile
 
 import numpy as np
 from collections import deque
@@ -10,6 +13,56 @@ import torch
 import torch.nn.functional
 
 from ..train import modelconfigs
+
+try:
+    from isal import isal_zlib as _isal_zlib
+except ImportError:
+    _isal_zlib = None
+
+
+def _fast_load_npz_selected(npz_file: str, keys: set[str]) -> dict[str, np.ndarray] | None:
+    """Bit-exact AVX-512 isal_zlib .npz reader for selected keys (~3x faster than stdlib np.load)."""
+    if _isal_zlib is None or os.environ.get("KATAGO_FAST_ISAL_NPZ", "1") == "0":
+        return None
+    try:
+        out: dict[str, np.ndarray] = {}
+        with open(npz_file, "rb") as raw_f:
+            with zipfile.ZipFile(raw_f, "r") as zf:
+                for info in zf.infolist():
+                    name = info.filename[:-4] if info.filename.endswith(".npy") else info.filename
+                    if name not in keys:
+                        continue
+                    if info.compress_type == zipfile.ZIP_DEFLATED:
+                        raw_f.seek(info.header_offset + 26)
+                        fn_len, ex_len = struct.unpack("<HH", raw_f.read(4))
+                        raw_f.seek(info.header_offset + 30 + fn_len + ex_len)
+                        raw = _isal_zlib.decompress(raw_f.read(info.compress_size), -15)
+                    elif info.compress_type == zipfile.ZIP_STORED:
+                        raw = zf.read(info)
+                    else:
+                        return None
+                    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+                        return None
+                    ver = raw[6]
+                    if ver == 1:
+                        hlen = struct.unpack_from("<H", raw, 8)[0]
+                        off = 10 + hlen
+                        hdr = raw[10:off].decode("latin1")
+                    elif ver in (2, 3):
+                        hlen = struct.unpack_from("<I", raw, 8)[0]
+                        off = 12 + hlen
+                        hdr = raw[12:off].decode("latin1")
+                    else:
+                        return None
+                    d = ast.literal_eval(hdr)
+                    if d.get("fortran_order", False):
+                        return None
+                    out[name] = np.frombuffer(raw, dtype=np.dtype(d["descr"]), offset=off).reshape(d["shape"])
+        if not keys.issubset(out.keys()):
+            return None
+        return out
+    except Exception:
+        return None
 
 # Needs to be kept in sync with GLOBAL_TARGET_NUM_CHANNELS in trainingwrite.cpp C++ code among other places.
 # Data format version 2 files (recorded in channel 63 of each row) had only 64 channels; they are zero-padded
@@ -69,28 +122,50 @@ def read_npz_training_data(
         model_config["version"] >= 17 and bool(model_config.get("predict_q_values"))
     )
 
+    use_gpu_unpackbits = (
+        torch.device(device).type == "cuda"
+        and os.environ.get("KATAGO_GPU_UNPACKBITS", "1") != "0"
+    )
+    gpu_bit_shifts = (
+        torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8, device=device)
+        if use_gpu_unpackbits
+        else None
+    )
+
     def load_npz_file(npz_file):
         # Select only THIS rank's rows up front, while the arrays are still in
         # their compact on-disk dtypes (packed bits / int8 / int16), so the
         # expensive unpackbits + float32 expansion runs on 1/world_size of the
         # data rather than the whole shard in every rank.
-        with np.load(npz_file) as npz:
+        need_q_for_s0 = afterstate_s0_config is not None
+        needed_keys = {
+            "binaryInputNCHWPacked",
+            "globalInputNC",
+            "policyTargetsNCMove",
+            "globalTargetsNC",
+            "scoreDistrN",
+            "valueTargetsNCHW",
+        }
+        if include_meta:
+            needed_keys.add("metadataInputNC")
+        if include_qvalues or need_q_for_s0:
+            needed_keys.add("qValueTargetsNCMove")
+
+        fast_npz = _fast_load_npz_selected(npz_file, needed_keys)
+        with (contextlib.nullcontext(fast_npz) if fast_npz is not None else np.load(npz_file)) as npz:
             num_samples = npz["globalInputNC"].shape[0]
             num_whole_steps = num_samples // (batch_size * world_size)
             used = num_whole_steps * world_size * batch_size
 
             def select_rank_rows(arr):
-                # Keep only the rows this rank will consume:
-                # reshape the used prefix to (steps, world_size, batch, ...) and
-                # take this rank's slice. For world_size>1 the trailing reshape
-                # forces a compact 1/world_size-size copy and lets the full
-                # decompressed array be freed immediately.
-                # Drop any trailing suffix that doesn't match the overall world batch size.
                 arr = arr[:used]
                 rest = arr.shape[1:]
                 arr = arr.reshape(num_whole_steps, world_size, batch_size, *rest)
                 arr = arr[:, rank]
-                return arr.reshape(num_whole_steps * batch_size, *rest)
+                out = np.ascontiguousarray(arr.reshape(num_whole_steps * batch_size, *rest))
+                if not out.flags.writeable:
+                    out = out.copy()
+                return out
 
             binaryInputNCHWPacked = select_rank_rows(npz["binaryInputNCHWPacked"])
             globalInputNC = select_rank_rows(npz["globalInputNC"])
@@ -102,14 +177,13 @@ def read_npz_training_data(
                 metadataInputNC = select_rank_rows(npz["metadataInputNC"]).astype(np.float32)
             else:
                 metadataInputNC = None
-            need_q_for_s0 = afterstate_s0_config is not None
             if include_qvalues or need_q_for_s0:
                 qValueTargetsRaw = select_rank_rows(npz["qValueTargetsNCMove"])
                 qValueTargetsNCMove = qValueTargetsRaw.astype(np.float32) if (include_qvalues and not need_q_for_s0) else None
             else:
                 qValueTargetsRaw = None
                 qValueTargetsNCMove = None
-        del npz
+        del fast_npz, npz
 
         if afterstate_s0_config is not None:
             assert not include_meta, "afterstate_s0_config is not supported together with metadata_encoder"
@@ -137,6 +211,13 @@ def read_npz_training_data(
                 rand=np.random.default_rng(seed=list(os.urandom(12))),
             )
         del qValueTargetsRaw
+
+        if use_gpu_unpackbits:
+            assert binaryInputNCHWPacked.ndim == 3
+            assert binaryInputNCHWPacked.shape[1] == num_bin_features
+            assert binaryInputNCHWPacked.shape[2] == (pos_len * pos_len + 7) // 8
+            assert globalInputNC.shape[1] == num_global_features
+            return (npz_file, binaryInputNCHWPacked, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove)
 
         binaryInputNCHW = np.unpackbits(binaryInputNCHWPacked,axis=2)
         assert len(binaryInputNCHW.shape) == 3
@@ -212,6 +293,15 @@ def read_npz_training_data(
                         if use_async_stream:
                             slot_h2d_events[slot] = prefetch_stream.record_event()
                             slot_idx += 1
+
+                        if use_gpu_unpackbits:
+                            b_sz, c_bin, _ = batch_binaryInputNCHW.shape
+                            batch_binaryInputNCHW = (
+                                ((batch_binaryInputNCHW.unsqueeze(-1) >> gpu_bit_shifts) & 1)
+                                .reshape(b_sz, c_bin, -1)[:, :, : pos_len * pos_len]
+                                .reshape(b_sz, c_bin, pos_len, pos_len)
+                                .to(torch.float32)
+                            )
 
                         (batch_binaryInputNCHW, batch_globalInputNC) = apply_history_matrices(
                             model_config, batch_binaryInputNCHW, batch_globalInputNC, batch_globalTargetsNC, h_base, h_builder
