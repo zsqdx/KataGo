@@ -164,6 +164,13 @@ if __name__ == "__main__":
     optional_args.add_argument('-main-loss-scale', type=float, help='Loss factor scale for main head', required=False)
     optional_args.add_argument('-intermediate-loss-scale', type=float, help='Loss factor scale for intermediate head', required=False)
 
+    optional_args.add_argument('-afterstate-s0-mode', type=str, default='off', choices=['off', 'antithetic', 'root-cooldown'], help='Antithetic 1-ply afterstate s0 augmentation mode (default off)', required=False)
+    optional_args.add_argument('-afterstate-s0-prob', type=float, default=1.0, help='Probability an eligible row is paired with its exact 1-ply afterstate s0', required=False)
+    optional_args.add_argument('-afterstate-s0-weight', type=float, default=1.0, help='Global loss weight multiplier on afterstate s0 rows', required=False)
+    optional_args.add_argument('-afterstate-s0-low-p0-weight', type=float, default=0.85, help='Weight factor on afterstate s0 rows where p0(a0) < 0.50', required=False)
+    optional_args.add_argument('-afterstate-s0-cooldown-samples', type=str, default=None, help='For root-cooldown mode: disable s0 once global_step_samples reaches this count (e.g. 10B)', required=False)
+    optional_args.add_argument('-afterstate-so-path', type=str, default=None, help='Optional path to libkatago_afterstate.so', required=False)
+
     args = vars(parser.parse_args())
 
 
@@ -447,6 +454,22 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     attn_logit_penalty_cap = args["attn_logit_penalty_cap"]
     attn_logit_penalty_coeff = args["attn_logit_penalty_coeff"]
     attn_logit_penalty_batch_frac = args["attn_logit_penalty_batch_frac"]
+    from katago.train.afterstate_s0 import AfterstateS0Config
+    afterstate_s0_cooldown_samples = (
+        parse_sample_count(args["afterstate_s0_cooldown_samples"])
+        if args["afterstate_s0_cooldown_samples"] is not None
+        else None
+    )
+    afterstate_s0_threads = max(1, min(4, (os.cpu_count() or 8) // max(1, world_size * max(1, data_prefetch_depth))))
+    afterstate_s0_cfg = AfterstateS0Config(
+        mode=args["afterstate_s0_mode"],
+        prob=args["afterstate_s0_prob"],
+        weight=args["afterstate_s0_weight"],
+        low_p0_weight=args["afterstate_s0_low_p0_weight"],
+        cooldown_samples=afterstate_s0_cooldown_samples,
+        so_path=args["afterstate_so_path"],
+        num_threads=afterstate_s0_threads,
+    )
     soft_policy_weight_scale = args["soft_policy_weight_scale"]
     disable_optimistic_policy = args["disable_optimistic_policy"]
     meta_kata_only_soft_policy = args["meta_kata_only_soft_policy"]
@@ -1716,6 +1739,17 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             logging.info("Currently up to data row " + str(train_state["total_num_data_rows"]))
             lookahead_counter = 0
             pending_metrics = None
+            subepoch_afterstate_cfg = (
+                afterstate_s0_cfg
+                if afterstate_s0_cfg.is_enabled(train_state["global_step_samples"])
+                else None
+            )
+            if afterstate_s0_cfg.mode != "off":
+                logging.info(
+                    f"Afterstate s0 active={subepoch_afterstate_cfg is not None} "
+                    f"(mode={afterstate_s0_cfg.mode}, prob={afterstate_s0_cfg.prob}, "
+                    f"weight={afterstate_s0_cfg.weight}, threads={afterstate_s0_cfg.num_threads})"
+                )
             for batch in trainloop_helpers.prefetch_batches(data_processing_pytorch.read_npz_training_data(
                 train_files_to_use,
                 batch_size,
@@ -1727,6 +1761,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 include_meta=raw_model.get_has_metadata_encoder(),
                 model_config=model_config,
                 prefetch_depth=data_prefetch_depth,
+                afterstate_s0_config=subepoch_afterstate_cfg,
             )):
                 optimizer.zero_grad(set_to_none=True)
                 extra_outputs = None
@@ -1897,6 +1932,24 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     trainloop_helpers.set_snapshot_metrics(
                         running_metrics["sums"], running_metrics["weights"], metrics, list(output_channel_metrics.keys())
                     )
+
+                    # Weight-certified attention logit upper bound (and post-QK-norm scale max)
+                    from katago.train.model_pytorch import TransformerAttentionBlock, compute_attn_logit_dataless_bounds
+                    attn_wbounds = compute_attn_logit_dataless_bounds(raw_model)
+                    if len(attn_wbounds) > 0:
+                        logit_monitor_keys = ["alogitwbound_max_batch"]
+                        metrics["alogitwbound_max_batch"] = max(attn_wbounds.values())
+                        qkn_scales = [
+                            max(m.q_norm.weight.abs().max().item(), m.k_norm.weight.abs().max().item())
+                            for m in raw_model.modules()
+                            if isinstance(m, TransformerAttentionBlock) and m.use_qk_norm
+                        ]
+                        if len(qkn_scales) > 0:
+                            metrics["qkn_scale_max_batch"] = max(qkn_scales)
+                            logit_monitor_keys.append("qkn_scale_max_batch")
+                        trainloop_helpers.set_snapshot_metrics(
+                            running_metrics["sums"], running_metrics["weights"], metrics, logit_monitor_keys
+                        )
 
                     if model_config["norm_kind"] == "brenorm" or model_config["norm_kind"] == "fixbrenorm":
                         metrics["brn_rmax"] = train_state["brenorm_rmax"]

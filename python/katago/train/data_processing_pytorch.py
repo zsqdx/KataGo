@@ -37,6 +37,7 @@ def read_npz_training_data(
     include_meta: bool,
     model_config: modelconfigs.ModelConfig,
     prefetch_depth: int = 1,
+    afterstate_s0_config=None,
 ):
     rand = np.random.default_rng(seed=list(os.urandom(12)))
     from .trainloop_helpers import is_async_prefetch_worker
@@ -101,11 +102,41 @@ def read_npz_training_data(
                 metadataInputNC = select_rank_rows(npz["metadataInputNC"]).astype(np.float32)
             else:
                 metadataInputNC = None
-            if include_qvalues:
-                qValueTargetsNCMove = select_rank_rows(npz["qValueTargetsNCMove"]).astype(np.float32)
+            need_q_for_s0 = afterstate_s0_config is not None
+            if include_qvalues or need_q_for_s0:
+                qValueTargetsRaw = select_rank_rows(npz["qValueTargetsNCMove"])
+                qValueTargetsNCMove = qValueTargetsRaw.astype(np.float32) if (include_qvalues and not need_q_for_s0) else None
             else:
+                qValueTargetsRaw = None
                 qValueTargetsNCMove = None
         del npz
+
+        if afterstate_s0_config is not None:
+            assert not include_meta, "afterstate_s0_config is not supported together with metadata_encoder"
+            assert pos_len == 19, f"afterstate_s0_config requires pos_len == 19, got {pos_len}"
+            assert batch_size % 2 == 0, f"afterstate_s0_config requires even batch_size, got {batch_size}"
+            from . import afterstate_s0
+            (
+                binaryInputNCHWPacked,
+                globalInputNC,
+                policyTargetsNCMove,
+                globalTargetsNC,
+                scoreDistrN,
+                valueTargetsNCHW,
+                qValueTargetsNCMove,
+            ) = afterstate_s0.augment_shard_with_s0(
+                binaryInputNCHWPacked,
+                globalInputNC,
+                policyTargetsNCMove,
+                globalTargetsNC,
+                scoreDistrN,
+                valueTargetsNCHW,
+                qValueTargetsRaw,
+                include_qvalues=include_qvalues,
+                config=afterstate_s0_config,
+                rand=np.random.default_rng(seed=list(os.urandom(12))),
+            )
+        del qValueTargetsRaw
 
         binaryInputNCHW = np.unpackbits(binaryInputNCHWPacked,axis=2)
         assert len(binaryInputNCHW.shape) == 3
