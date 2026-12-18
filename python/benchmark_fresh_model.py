@@ -16,7 +16,7 @@ import torch.multiprocessing
 from torch.amp import autocast, GradScaler
 
 from katago.train import modelconfigs
-from katago.train.model_pytorch import Model
+from katago.train.model_pytorch import Model, PackedTokens
 from katago.train.metrics_pytorch import Metrics
 from katago.train import data_processing_pytorch
 from katago.train import trainloop_helpers
@@ -484,7 +484,7 @@ def trainloop_worker(rank, world_size, args):
         optimizer.zero_grad(set_to_none=True)
         if raw_model.packed_tokens and "packedIndex" in batch:
             raw_model._prepacked_tokens = (
-                model_pytorch.PackedTokens(
+                PackedTokens(
                     pos=batch["packedPos"],
                     cu_seqlens=batch["packedCuSeqlens"],
                     max_seqlen=pos_len * pos_len,

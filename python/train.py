@@ -39,7 +39,7 @@ from torch.amp import autocast, GradScaler
 from muon.muon import MuonWithAuxAdam, SingleDeviceMuonWithAuxAdam
 
 from katago.train import modelconfigs
-from katago.train.model_pytorch import Model, ExtraOutputs, MetadataEncoder
+from katago.train.model_pytorch import Model, ExtraOutputs, MetadataEncoder, PackedTokens
 from katago.train.metrics_pytorch import Metrics
 from katago.utils.training_data_generator import TrainingDataGenerator
 from katago.train import load_model
@@ -1769,7 +1769,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 #     extra_outputs = ExtraOutputs([MetadataEncoder.OUTMEAN_KEY,MetadataEncoder.OUTLOGVAR_KEY])
                 if raw_model.packed_tokens and "packedIndex" in batch:
                     raw_model._prepacked_tokens = (
-                        model_pytorch.PackedTokens(
+                        PackedTokens(
                             pos=batch["packedPos"],
                             cu_seqlens=batch["packedCuSeqlens"],
                             max_seqlen=pos_len * pos_len,
