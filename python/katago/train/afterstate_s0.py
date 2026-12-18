@@ -284,6 +284,10 @@ def augment_shard_with_s0(
             g_next[:, 20] = -g_src[:, 20]
 
             # Exact per-row board-area TD1/2/3 inversion:
+            # KataGo globalTargetsNC layout (cpp/dataio/trainingwrite.cpp):
+            #   TD1: [4,5,6]=w,l,nr, [7]=score
+            #   TD2: [8,9,10]=w,l,nr, [11]=score
+            #   TD3: [12,13,14]=w,l,nr, [15]=score
             # td(t) = alpha * r(t) + (1 - alpha) * td_opp(t+1)
             areas = _board_area_from_plane0(s0_bin[:, 0, :]).astype(np.float32)
             r_w = g_src[:, 16]
@@ -293,7 +297,8 @@ def augment_shard_with_s0(
             for td_i, c_td in enumerate(_TD_AREA_COEFFS):
                 alpha = 1.0 / (1.0 + areas * np.float32(c_td))
                 inv_one_minus = 1.0 / (1.0 - alpha)
-                v_off = 4 + 3 * td_i
+                v_off = 4 + 4 * td_i
+                s_off = v_off + 3
                 nw = np.clip((g_src[:, v_off + 1] - alpha * r_l) * inv_one_minus, 0.0, 1.0)
                 nl = np.clip((g_src[:, v_off + 0] - alpha * r_w) * inv_one_minus, 0.0, 1.0)
                 nnr = np.clip((g_src[:, v_off + 2] - alpha * r_nr) * inv_one_minus, 0.0, 1.0)
@@ -301,7 +306,7 @@ def augment_shard_with_s0(
                 g_next[:, v_off + 0] = nw / denom
                 g_next[:, v_off + 1] = nl / denom
                 g_next[:, v_off + 2] = nnr / denom
-                g_next[:, 13 + td_i] = -((g_src[:, 13 + td_i] - alpha * r_sc) * inv_one_minus)
+                g_next[:, s_off] = -((g_src[:, s_off] - alpha * r_sc) * inv_one_minus)
 
             # Short-term root value placeholders (not used in loss, kept consistent)
             q_wl = q_targets_raw[src, 0, m0[src]].astype(np.float32) / 32000.0
