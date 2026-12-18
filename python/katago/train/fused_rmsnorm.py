@@ -111,6 +111,101 @@ def _rmsnorm_bwd_stage2_kernel(
     tl.store(DW + offs_c, acc.to(DW.dtype.element_ty), mask=mask_c)
 
 
+@triton.jit
+def _rmsnorm_192_fwd_kernel(
+    X, RES, W, Y, X_OUT, M, EPS,
+    BLOCK_M: tl.constexpr, HAS_RES: tl.constexpr,
+):
+    # Unmasked 3x64 (128-bit LDG.128) fast path for C=192: hits ~5.5+ TB/s on B200 HBM3e.
+    pid = tl.program_id(0)
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < M
+    base = offs_m.to(tl.int64)[:, None] * 192
+    c0 = tl.arange(0, 64)
+
+    x0 = tl.load(X + base + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+    x1 = tl.load(X + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+    x2 = tl.load(X + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+    if HAS_RES:
+        r0 = tl.load(RES + base + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        r1 = tl.load(RES + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        r2 = tl.load(RES + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        x0_lo = (x0 + r0).to(X_OUT.dtype.element_ty)
+        x1_lo = (x1 + r1).to(X_OUT.dtype.element_ty)
+        x2_lo = (x2 + r2).to(X_OUT.dtype.element_ty)
+        tl.store(X_OUT + base + c0[None, :], x0_lo, mask=mask_m[:, None])
+        tl.store(X_OUT + base + 64 + c0[None, :], x1_lo, mask=mask_m[:, None])
+        tl.store(X_OUT + base + 128 + c0[None, :], x2_lo, mask=mask_m[:, None])
+        x0 = x0_lo.to(tl.float32)
+        x1 = x1_lo.to(tl.float32)
+        x2 = x2_lo.to(tl.float32)
+
+    w0 = tl.load(W + c0).to(tl.float32)
+    w1 = tl.load(W + 64 + c0).to(tl.float32)
+    w2 = tl.load(W + 128 + c0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + EPS)[:, None]
+    tl.store(Y + base + c0[None, :], (x0 * rstd * w0[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
+    tl.store(Y + base + 64 + c0[None, :], (x1 * rstd * w1[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
+    tl.store(Y + base + 128 + c0[None, :], (x2 * rstd * w2[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
+
+
+@triton.jit
+def _rmsnorm_192_bwd_stage1_kernel(
+    DY, DX_RES, X, W, DX, PARTIALS_DW, M, EPS,
+    BLOCK_M: tl.constexpr, HAS_DX_RES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_tiles = tl.cdiv(M, BLOCK_M)
+    base_tiles = num_tiles // num_progs
+    rem = num_tiles % num_progs
+    tile_start = pid * base_tiles + tl.minimum(pid, rem)
+    tile_end = tile_start + base_tiles + tl.where(pid < rem, 1, 0)
+
+    c0 = tl.arange(0, 64)
+    w0 = tl.load(W + c0).to(tl.float32)
+    w1 = tl.load(W + 64 + c0).to(tl.float32)
+    w2 = tl.load(W + 128 + c0).to(tl.float32)
+    dw0 = tl.zeros((64,), dtype=tl.float32)
+    dw1 = tl.zeros((64,), dtype=tl.float32)
+    dw2 = tl.zeros((64,), dtype=tl.float32)
+
+    for tile_id in range(tile_start, tile_end):
+        offs_m = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        base = offs_m.to(tl.int64)[:, None] * 192
+        x0 = tl.load(X + base + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        x1 = tl.load(X + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        x2 = tl.load(X + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        dy0 = tl.load(DY + base + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        dy1 = tl.load(DY + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        dy2 = tl.load(DY + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+
+        rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + EPS)[:, None]
+        xh0, xh1, xh2 = x0 * rstd, x1 * rstd, x2 * rstd
+        dw0 += tl.sum(dy0 * xh0, axis=0)
+        dw1 += tl.sum(dy1 * xh1, axis=0)
+        dw2 += tl.sum(dy2 * xh2, axis=0)
+
+        dyw0, dyw1, dyw2 = dy0 * w0[None, :], dy1 * w1[None, :], dy2 * w2[None, :]
+        dot = (tl.sum(dyw0 * xh0 + dyw1 * xh1 + dyw2 * xh2, axis=1) * (1.0 / 192.0))[:, None]
+        dx0 = (dyw0 - xh0 * dot) * rstd
+        dx1 = (dyw1 - xh1 * dot) * rstd
+        dx2 = (dyw2 - xh2 * dot) * rstd
+        if HAS_DX_RES:
+            dx0 += tl.load(DX_RES + base + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            dx1 += tl.load(DX_RES + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            dx2 += tl.load(DX_RES + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        tl.store(DX + base + c0[None, :], dx0.to(DX.dtype.element_ty), mask=mask_m[:, None])
+        tl.store(DX + base + 64 + c0[None, :], dx1.to(DX.dtype.element_ty), mask=mask_m[:, None])
+        tl.store(DX + base + 128 + c0[None, :], dx2.to(DX.dtype.element_ty), mask=mask_m[:, None])
+
+    pbase = pid.to(tl.int64) * 192
+    tl.store(PARTIALS_DW + pbase + c0, dw0)
+    tl.store(PARTIALS_DW + pbase + 64 + c0, dw1)
+    tl.store(PARTIALS_DW + pbase + 128 + c0, dw2)
+
+
 def _tile_cfg(C: int) -> tuple[int, int, int]:
     block_c = max(16, triton.next_power_of_2(C))
     # Keep BLOCK_M * BLOCK_C <= 2048 so register usage stays low (~64 regs/thread at 4 warps).
@@ -132,8 +227,21 @@ def _bwd_impl(
     dx = torch.empty_like(x)
     if M == 0:
         return dx, torch.zeros_like(weight)
-    block_m, block_c, num_warps = _tile_cfg(C)
     num_sm = _get_num_sm(x.device)
+    if C == 192:
+        block_m, num_warps = 16, 4
+        num_progs = min(triton.cdiv(M, block_m), 4 * num_sm)
+        partials = torch.empty((num_progs, 192), dtype=torch.float32, device=x.device)
+        _rmsnorm_192_bwd_stage1_kernel[(num_progs,)](
+            dy, dx_res if dx_res is not None else dy, x, weight_c, dx, partials,
+            M, float(eps), BLOCK_M=block_m, HAS_DX_RES=dx_res is not None, num_warps=num_warps,
+        )
+        dw = torch.empty_like(weight)
+        _rmsnorm_bwd_stage2_kernel[(1,)](
+            partials, dw, num_progs, C=192, BLOCK_P=64, BLOCK_C=256, num_warps=4,
+        )
+        return dx, dw
+    block_m, block_c, num_warps = _tile_cfg(C)
     num_progs = min(triton.cdiv(M, block_m), 4 * num_sm)
     partials = torch.empty((num_progs, C), dtype=torch.float32, device=x.device)
     _rmsnorm_bwd_stage1_kernel[(num_progs,)](
@@ -168,11 +276,18 @@ def fused_rmsnorm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
     M = x.numel() // C
     y = torch.empty_like(x)
     if M > 0:
-        block_m, block_c, num_warps = _tile_cfg(C)
-        _rmsnorm_fwd_kernel[(triton.cdiv(M, block_m),)](
-            x, x, weight_c, y, y, M, float(eps),
-            C=C, BLOCK_M=block_m, BLOCK_C=block_c, HAS_RES=False, num_warps=num_warps,
-        )
+        if C == 192:
+            block_m = 16
+            _rmsnorm_192_fwd_kernel[(triton.cdiv(M, block_m),)](
+                x, x, weight_c, y, y, M, float(eps),
+                BLOCK_M=block_m, HAS_RES=False, num_warps=4,
+            )
+        else:
+            block_m, block_c, num_warps = _tile_cfg(C)
+            _rmsnorm_fwd_kernel[(triton.cdiv(M, block_m),)](
+                x, x, weight_c, y, y, M, float(eps),
+                C=C, BLOCK_M=block_m, BLOCK_C=block_c, HAS_RES=False, num_warps=num_warps,
+            )
     return y
 
 
@@ -208,11 +323,18 @@ def fused_add_rmsnorm_fwd(
     y = torch.empty_like(x)
     x_sum = torch.empty_like(x)
     if M > 0:
-        block_m, block_c, num_warps = _tile_cfg(C)
-        _rmsnorm_fwd_kernel[(triton.cdiv(M, block_m),)](
-            x, residual, weight_c, y, x_sum, M, float(eps),
-            C=C, BLOCK_M=block_m, BLOCK_C=block_c, HAS_RES=True, num_warps=num_warps,
-        )
+        if C == 192:
+            block_m = 16
+            _rmsnorm_192_fwd_kernel[(triton.cdiv(M, block_m),)](
+                x, residual, weight_c, y, x_sum, M, float(eps),
+                BLOCK_M=block_m, HAS_RES=True, num_warps=4,
+            )
+        else:
+            block_m, block_c, num_warps = _tile_cfg(C)
+            _rmsnorm_fwd_kernel[(triton.cdiv(M, block_m),)](
+                x, residual, weight_c, y, x_sum, M, float(eps),
+                C=C, BLOCK_M=block_m, BLOCK_C=block_c, HAS_RES=True, num_warps=num_warps,
+            )
     return y, x_sum
 
 

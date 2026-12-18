@@ -685,7 +685,7 @@ def _qkn_fwd_impl(
     return q_out, k_out, v_out, qn2, kn2
 
 
-_PACKED_PERSISTENT_QKN_BWD = perf_config.get_setting("KATAGO_FUSED_ROPE_PACKED_PERSISTENT") != "0"
+_PACKED_PERSISTENT_QKN_BWD = perf_config.get_setting("KATAGO_FUSED_ROPE_PACKED_PERSISTENT") == "1"
 _SM_COUNT_CACHE: dict[int, int] = {}
 
 
@@ -982,9 +982,10 @@ def _qkn_bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, q_weight, k_weight, eps, p
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
     )
     grad_freqs = partials.sum(dim=0).to(freqs.dtype)
-    grad_w = partials_w.sum(dim=0)
-    # Separate tensors: custom op outputs must not alias each other.
-    return grad_qkv, grad_freqs, grad_w[0].to(q_weight.dtype, copy=True), grad_w[1].to(k_weight.dtype, copy=True)
+    # Separate reductions produce distinct allocations (no aliasing, avoids 2x copy=True DtoD memcpy).
+    grad_qw = partials_w[:, 0].sum(dim=0).to(q_weight.dtype)
+    grad_kw = partials_w[:, 1].sum(dim=0).to(k_weight.dtype)
+    return grad_qkv, grad_freqs, grad_qw, grad_kw
 
 
 @torch.library.custom_op("katago::rope_qkn_backward", mutates_args=())

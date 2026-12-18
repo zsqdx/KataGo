@@ -466,12 +466,13 @@ def _varlen_bwd_dkv_tma_kernel(
         tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
 
 
+_TMA_FWD_SETTING = perf_config.get_setting("KATAGO_BOARD_ATTN_TMA_FWD")
 _TMA_2PASS_SETTING = perf_config.get_setting("KATAGO_BOARD_ATTN_TMA_2PASS")
 _TMA_AVAILABLE_CACHE: dict[int, bool] = {}
 
 
-def _use_tma_2pass(q: torch.Tensor, max_seqlen: int) -> bool:
-    if _TMA_2PASS_SETTING == "0" or q.dtype not in (torch.float16, torch.bfloat16) or not q.is_cuda:
+def _tma_hardware_ok(q: torch.Tensor, max_seqlen: int) -> bool:
+    if q.dtype not in (torch.float16, torch.bfloat16) or not q.is_cuda:
         return False
     _, H, T, D = q.shape
     if (D * q.element_size()) % 16 != 0 or H * T + max_seqlen >= 2**31:
@@ -482,12 +483,23 @@ def _use_tma_2pass(q: torch.Tensor, max_seqlen: int) -> bool:
         major, _ = torch.cuda.get_device_capability(idx)
         try:
             from triton.tools.tensor_descriptor import TensorDescriptor  # noqa: F401
-            # Enable by default on Hopper/Blackwell (sm >= 90); explicit "1" also enables on sm >= 90.
             ok = major >= 9
         except ImportError:
             ok = False
         _TMA_AVAILABLE_CACHE[idx] = ok
     return ok
+
+
+def _use_tma_fwd(q: torch.Tensor, max_seqlen: int) -> bool:
+    if _TMA_FWD_SETTING == "0":
+        return False
+    return _tma_hardware_ok(q, max_seqlen)
+
+
+def _use_tma_2pass_bwd(q: torch.Tensor, max_seqlen: int) -> bool:
+    if _TMA_2PASS_SETTING != "1":
+        return False
+    return _tma_hardware_ok(q, max_seqlen)
 
 
 _VARLEN_FWD_CONFIG = perf_config.kernel_config("board_attn_varlen_fwd", dict(BLOCK_M=64, BLOCK_N=128, num_warps=4, num_stages=3))
@@ -516,7 +528,7 @@ def _varlen_fwd_impl(q, k, v, cu_seqlens, max_seqlen, scale, cfg):
     lse = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
     if T == 0:
         return o, lse
-    if not ieee and _use_tma_2pass(q, max_seqlen) and k.data_ptr() % 16 == 0 and v.data_ptr() % 16 == 0:
+    if not ieee and _use_tma_fwd(q, max_seqlen) and k.data_ptr() % 16 == 0 and v.data_ptr() % 16 == 0:
         from triton.tools.tensor_descriptor import TensorDescriptor
         block_m, block_n = 128, 64
         k_desc = TensorDescriptor.from_tensor(k.view(H * T, D), [block_n, D])
@@ -524,7 +536,7 @@ def _varlen_fwd_impl(q, k, v, cu_seqlens, max_seqlen, scale, cfg):
         grid = (triton.cdiv(max_seqlen, block_m), num_seqs * H)
         _varlen_fwd_tma_kernel[grid](
             q, k_desc, v_desc, o, lse, cu_seqlens, scale * LOG2E, T, H,
-            D=D, BLOCK_M=block_m, BLOCK_N=block_n, WARP_SPEC=True, num_warps=4, num_stages=3,
+            D=D, BLOCK_M=block_m, BLOCK_N=block_n, WARP_SPEC=False, num_warps=4, num_stages=3,
         )
         return o, lse
     grid = (triton.cdiv(max_seqlen, cfg["BLOCK_M"]), num_seqs * H)
@@ -545,7 +557,7 @@ def _varlen_bwd_impl(do, q, k, v, o, lse, cu_seqlens, max_seqlen, scale, cfg):
         return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     if (
         not ieee
-        and _use_tma_2pass(q, max_seqlen)
+        and _use_tma_2pass_bwd(q, max_seqlen)
         and q.data_ptr() % 16 == 0
         and k.data_ptr() % 16 == 0
         and v.data_ptr() % 16 == 0
@@ -562,7 +574,7 @@ def _varlen_bwd_impl(do, q, k, v, o, lse, cu_seqlens, max_seqlen, scale, cfg):
         v_desc = TensorDescriptor.from_tensor(v.view(H * T, D), [bn_dq, D])
         _varlen_bwd_dq_tma_kernel[(triton.cdiv(max_seqlen, bm_dq), num_seqs * H)](
             q, k_desc, v_desc, o, do, lse, delta, cu_seqlens, dq, scale, scale * LOG2E, T, H,
-            D=D, BLOCK_M=bm_dq, BLOCK_N=bn_dq, WARP_SPEC=True, num_warps=4, num_stages=3,
+            D=D, BLOCK_M=bm_dq, BLOCK_N=bn_dq, WARP_SPEC=False, num_warps=4, num_stages=3,
         )
         # Pass 2: transposed dKV (BLOCK_N=128 tcgen05, zero P/dS transposes)
         bm_dkv, bn_dkv = 64, 128
@@ -570,7 +582,7 @@ def _varlen_bwd_impl(do, q, k, v, o, lse, cu_seqlens, max_seqlen, scale, cfg):
         do_desc = TensorDescriptor.from_tensor(do.view(H * T, D), [bm_dkv, D])
         _varlen_bwd_dkv_tma_kernel[(triton.cdiv(max_seqlen, bn_dkv), num_seqs * H)](
             q_desc, do_desc, k, v, lse, delta, cu_seqlens, dk, dv, scale, scale * LOG2E, T, H,
-            D=D, BLOCK_M=bm_dkv, BLOCK_N=bn_dkv, WARP_SPEC=True, num_warps=4, num_stages=3,
+            D=D, BLOCK_M=bm_dkv, BLOCK_N=bn_dkv, WARP_SPEC=False, num_warps=4, num_stages=3,
         )
         return dq, dk, dv
     # Every row of the packed sequence belongs to some board, so the plain kernel computes delta for all of them.
