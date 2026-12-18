@@ -472,6 +472,9 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         self._fused_adam_step_cache = {}
         self._use_ns_cudagraph = _env_flag("KATAGO_MUON_NS_CUDAGRAPH", default=True)
         self._ns_cudagraphs = {}
+        self._use_ptx_apply = _env_flag("KATAGO_PTX_KERNELS", default=True)
+        self._ptx_apply_mod = False
+        self._ptx_floor_cache = {}
 
     def load_state_dict(self, state_dict):
         """Load optimizer state, but drop it with a warning if the saved per-parameter tensors do
@@ -521,6 +524,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                 raise ValueError("Weight decay floor given for a tensor that is not an optimizer parameter")
         self.weight_decay_floor_norms = {p: float(f) for p, f in floor_norms.items() if float(f) > 0.0}
         self._stacked_floor_cache = {}
+        self._ptx_floor_cache = {}
 
     def _decay_stacked_run_(self, params, stacked_update, weight_decay):
         """Add the floored weight decay term of `params` to their stacked update, in place.
@@ -647,6 +651,38 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         The parameters are processed in chunks so that the fp32 scaled updates of only one chunk are
         alive at a time (the same elementwise ops in the same order, so the result is unchanged).
         """
+        if self._use_ptx_apply and len(params) > 0 and params[0].is_cuda:
+            if self._ptx_apply_mod is False:
+                try:
+                    from katago.train import ptx_kernels as _pm
+                    self._ptx_apply_mod = _pm if _pm.is_available() else None
+                except Exception:
+                    self._ptx_apply_mod = None
+            if (
+                self._ptx_apply_mod is not None
+                and all(p.is_cuda and p.dtype == torch.float32 for p in params)
+                and all(u.is_cuda and u.dtype in (torch.bfloat16, torch.float32, torch.float16) for u in updates)
+            ):
+                scales = [
+                    float(self._update_scale((len(p), p.numel() // len(p)) if p.ndim == 4 else tuple(p.shape)))
+                    for p in params
+                ]
+                floors = []
+                for p in params:
+                    fval = self.weight_decay_floor_norms.get(p) if p.dim() >= 2 else None
+                    if fval is not None:
+                        ckey = (p.device, fval)
+                        ft = self._ptx_floor_cache.get(ckey)
+                        if ft is None:
+                            ft = torch.tensor(float(fval), dtype=torch.float32, device=p.device)
+                            self._ptx_floor_cache[ckey] = ft
+                        floors.append(ft)
+                    else:
+                        floors.append(None)
+                self._ptx_apply_mod.muon_apply_floored_wd(
+                    params, updates, scales, floors, float(group["lr"]), float(group["weight_decay"])
+                )
+                return
         if self.use_stacked_weight_decay and group["weight_decay"] != 0.0 and len(self.weight_decay_floor_norms) > 0:
             # Same elementwise arithmetic, batched over runs of adjacent same-shaped floored params
             # (groups are sorted by size, so same-shaped params are adjacent).

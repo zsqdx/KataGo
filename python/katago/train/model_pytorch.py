@@ -53,11 +53,27 @@ FUSED_ROPE_PENALTY_NORMS = env_flag("KATAGO_FUSED_ROPE_PENALTY_NORMS", default=T
 # - KATAGO_RMSNORM_CAST_WEIGHT: cast RMSNorm fp32 weight to input autocast dtype to hit fused CUDA RMSNorm.
 # - KATAGO_ADDMM_RESIDUAL: fuse inner transformer residual adds into out_proj / ffn_linear2 via torch.addmm.
 FUSED_RMSNORM = env_flag("KATAGO_FUSED_RMSNORM", default=True)
+PTX_KERNELS = env_flag("KATAGO_PTX_KERNELS", default=True)
 VARLEN_FA2 = env_flag("KATAGO_VARLEN_FA2", default=False)
 RMSNORM_CAST_WEIGHT = env_flag("KATAGO_RMSNORM_CAST_WEIGHT", default=False)
 ADDMM_RESIDUAL = env_flag("KATAGO_ADDMM_RESIDUAL", default=False)
 AMP_NORMMASK = env_flag("KATAGO_AMP_NORMMASK", default=False)
 FUSED_HEAD_CONV1 = env_flag("KATAGO_FUSED_HEAD_CONV1", default=False)
+
+_PTX_KERNELS_MOD = False  # False = uninitialized, None = unavailable, module = ready
+
+def _get_ptx_kernels():
+    global _PTX_KERNELS_MOD
+    if _PTX_KERNELS_MOD is False:
+        if not PTX_KERNELS:
+            _PTX_KERNELS_MOD = None
+        else:
+            try:
+                from . import ptx_kernels as _pm
+                _PTX_KERNELS_MOD = _pm if _pm.is_available() else None
+            except Exception:
+                _PTX_KERNELS_MOD = None
+    return _PTX_KERNELS_MOD
 
 def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
     if (
@@ -66,8 +82,12 @@ def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
         and norm_mod.weight is not None
         and len(norm_mod.normalized_shape) == 1
     ):
-        from .fused_rmsnorm import fused_rmsnorm_fwd
         eps = norm_mod.eps if norm_mod.eps is not None else torch.finfo(x.dtype).eps
+        if x.dtype == torch.bfloat16:
+            ptx = _get_ptx_kernels()
+            if ptx is not None:
+                return ptx.rmsnorm(x, norm_mod.weight, float(eps))
+        from .fused_rmsnorm import fused_rmsnorm_fwd
         return fused_rmsnorm_fwd(x, norm_mod.weight, float(eps))
     if RMSNORM_CAST_WEIGHT and norm_mod.weight is not None and x.dtype != norm_mod.weight.dtype:
         return torch.nn.functional.rms_norm(x, norm_mod.normalized_shape, norm_mod.weight.to(x.dtype), norm_mod.eps)
@@ -81,8 +101,12 @@ def _add_rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor, residual: tor
         and norm_mod.weight is not None
         and len(norm_mod.normalized_shape) == 1
     ):
-        from .fused_rmsnorm import fused_add_rmsnorm_fwd
         eps = norm_mod.eps if norm_mod.eps is not None else torch.finfo(x.dtype).eps
+        if x.dtype == torch.bfloat16:
+            ptx = _get_ptx_kernels()
+            if ptx is not None:
+                return ptx.add_rmsnorm(x, residual, norm_mod.weight, float(eps))
+        from .fused_rmsnorm import fused_add_rmsnorm_fwd
         return fused_add_rmsnorm_fwd(x, residual, norm_mod.weight, float(eps))
     x_sum = x + residual
     return _rms_norm_amp(norm_mod, x_sum), x_sum
@@ -2546,12 +2570,20 @@ class TransformerAttentionBlock(torch.nn.Module):
             qkv_weight = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
             qkv = torch.nn.functional.linear(x_norm, qkv_weight)
             if use_fused_rope and self.use_qk_norm and FUSED_QK_NORM:
-                from .fused_rope import learnable_rope_qkn
-                out = learnable_rope_qkn(
-                    qkv, self.rope_freqs, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps,
-                    self.pos_len, self.num_heads, self.q_head_dim, self.v_head_dim, norm_batch=penalty_norm_batch,
-                    pos=packed_pos, output_thd=use_varlen_fa2,
-                )  # q, k rotated and normalized and v, each (B, H, S, head dim) (THD-backed when use_varlen_fa2)
+                ptx = _get_ptx_kernels() if (packed_pos is not None and not use_varlen_fa2 and qkv.dtype == torch.bfloat16 and self.q_head_dim == 32 and self.v_head_dim == 32) else None
+                if ptx is not None:
+                    out = ptx.rope_qkn_packed(
+                        qkv, self.rope_freqs, self.q_norm.weight, self.k_norm.weight, packed_pos,
+                        float(self.q_norm.eps), self.pos_len, self.num_heads, self.q_head_dim, self.v_head_dim,
+                        norm_batch=penalty_norm_batch,
+                    )
+                else:
+                    from .fused_rope import learnable_rope_qkn
+                    out = learnable_rope_qkn(
+                        qkv, self.rope_freqs, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps,
+                        self.pos_len, self.num_heads, self.q_head_dim, self.v_head_dim, norm_batch=penalty_norm_batch,
+                        pos=packed_pos, output_thd=use_varlen_fa2,
+                    )  # q, k rotated and normalized and v, each (B, H, S, head dim) (THD-backed when use_varlen_fa2)
                 q, k, v = out[:3]
                 if penalty_norm_batch > 0:
                     penalty_norms = out[3:]
@@ -2742,8 +2774,12 @@ class TransformerAttentionBlock(torch.nn.Module):
             )
             attn_is_thd = True
         elif packed is not None:
-            from .board_attention import board_attention_varlen
-            attn_output = board_attention_varlen(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
+            ptx = _get_ptx_kernels() if (q.dtype == torch.bfloat16 and q.shape[-1] == 32 and v.shape[-1] == 32) else None
+            if ptx is not None:
+                attn_output = ptx.board_attn_varlen(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
+            else:
+                from .board_attention import board_attention_varlen
+                attn_output = board_attention_varlen(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
         elif (flex_block_mask is not None and ATTENTION_KERNEL == "board" and q.dtype in (torch.float16, torch.bfloat16)
                 and self.q_head_dim == self.v_head_dim and self.q_head_dim in (16, 32, 64)):
             # Shape conditions as in katago.train.board_attention.is_supported, checked here so that triton is only
