@@ -55,6 +55,8 @@ FUSED_ROPE_PENALTY_NORMS = env_flag("KATAGO_FUSED_ROPE_PENALTY_NORMS", default=T
 VARLEN_FA2 = env_flag("KATAGO_VARLEN_FA2", default=False)
 RMSNORM_CAST_WEIGHT = env_flag("KATAGO_RMSNORM_CAST_WEIGHT", default=False)
 ADDMM_RESIDUAL = env_flag("KATAGO_ADDMM_RESIDUAL", default=False)
+AMP_NORMMASK = env_flag("KATAGO_AMP_NORMMASK", default=False)
+FUSED_HEAD_CONV1 = env_flag("KATAGO_FUSED_HEAD_CONV1", default=False)
 
 def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
     if RMSNORM_CAST_WEIGHT and norm_mod.weight is not None and x.dtype != norm_mod.weight.dtype:
@@ -440,6 +442,19 @@ class NormMask(torch.nn.Module):
             beta = self.beta
             gamma = self.gamma
 
+        keep_amp_dtype = (
+            AMP_NORMMASK
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and (
+                self.norm_kind in ("fixup", "fixscale")
+                or (self.norm_kind == "fixscaleonenorm" and not self.is_last_batchnorm)
+            )
+        )
+        if keep_amp_dtype:
+            beta = beta.to(x.dtype)
+            if gamma is not None:
+                gamma = gamma.to(x.dtype)
+
         if self.scale is not None:
             if gamma is not None:
                 if self.gamma_weight_decay_center_1:
@@ -458,6 +473,8 @@ class NormMask(torch.nn.Module):
                 out = x + beta
         if self.skip_mask:
             return out
+        if keep_amp_dtype and mask.dtype != x.dtype:
+            mask = mask.to(x.dtype)
         return out * mask
 
 
@@ -2988,9 +3005,12 @@ class PolicyHead(torch.nn.Module):
     def add_brenorm_clippage(self, upper_rclippage, lower_rclippage, dclippage):
         pass
 
-    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None):
-        outp = self.conv1p(x)
-        outg = self.conv1g(x)
+    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None, precomputed_conv1=None):
+        if precomputed_conv1 is not None:
+            outp, outg = precomputed_conv1
+        else:
+            outp = self.conv1p(x)
+            outg = self.conv1g(x)
 
         outg = self.biasg(outg, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum)
         outg = self.actg(outg)
@@ -3132,9 +3152,13 @@ class ValueHead(torch.nn.Module):
     def add_brenorm_clippage(self, upper_rclippage, lower_rclippage, dclippage):
         pass
 
-    def forward(self, x, mask, mask_sum_hw, mask_sum:float, input_global, extra_outputs: Optional[ExtraOutputs]):
-        outv1 = x
-        outv1 = self.conv1(outv1)
+    def forward(self, x, mask, mask_sum_hw, mask_sum:float, input_global, extra_outputs: Optional[ExtraOutputs], precomputed_conv1=None):
+        if precomputed_conv1 is not None:
+            outv1, raw_futurepos, raw_seki = precomputed_conv1
+        else:
+            outv1 = self.conv1(x)
+            raw_futurepos = None
+            raw_seki = None
         outv1 = self.bias1(outv1, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum)
         outv1 = self.act1(outv1)
 
@@ -3147,10 +3171,15 @@ class ValueHead(torch.nn.Module):
         out_value = self.linear_valuehead(outv2)
         out_miscvalue = self.linear_miscvaluehead(outv2)
         out_moremiscvalue = self.linear_moremiscvaluehead(outv2)
-        out_ownership = self.conv_ownership(outv1) * mask
-        out_scoring = self.conv_scoring(outv1) * mask
-        out_futurepos = self.conv_futurepos(x) * mask
-        out_seki = self.conv_seki(x) * mask
+        if FUSED_HEAD_CONV1 and self.conv_ownership.bias is None and self.conv_scoring.bias is None:
+            w_os = torch.cat([self.conv_ownership.weight, self.conv_scoring.weight], dim=0)
+            out_os = torch.nn.functional.conv2d(outv1, w_os) * mask
+            out_ownership, out_scoring = out_os[:, :1], out_os[:, 1:]
+        else:
+            out_ownership = self.conv_ownership(outv1) * mask
+            out_scoring = self.conv_scoring(outv1) * mask
+        out_futurepos = (raw_futurepos if raw_futurepos is not None else self.conv_futurepos(x)) * mask
+        out_seki = (raw_seki if raw_seki is not None else self.conv_seki(x)) * mask
 
         # Score belief head
         batch_size = x.shape[0]
@@ -4517,8 +4546,35 @@ class Model(torch.nn.Module):
             mask_sum_hw_fp32 = mask_sum_hw.float()
             mask_sum_fp32 = mask_sum.float()
             input_global_fp32 = input_global.float()
+            pol_pre = None
+            val_pre = None
+            if (
+                FUSED_HEAD_CONV1
+                and self.policy_head.conv1p.bias is None
+                and self.policy_head.conv1g.bias is None
+                and self.value_head.conv1.bias is None
+                and self.value_head.conv_futurepos.bias is None
+                and self.value_head.conv_seki.bias is None
+            ):
+                w_all = torch.cat([
+                    self.policy_head.conv1p.weight,
+                    self.policy_head.conv1g.weight,
+                    self.value_head.conv1.weight,
+                    self.value_head.conv_futurepos.weight,
+                    self.value_head.conv_seki.weight,
+                ], dim=0)
+                c_p1 = self.policy_head.conv1p.weight.shape[0]
+                c_g1 = self.policy_head.conv1g.weight.shape[0]
+                c_v1 = self.value_head.conv1.weight.shape[0]
+                c_fp = self.value_head.conv_futurepos.weight.shape[0]
+                c_sk = self.value_head.conv_seki.weight.shape[0]
+                h_all = torch.nn.functional.conv2d(out, w_all)
+                outp, outg, outv1, outfp, outsk = torch.split(h_all, [c_p1, c_g1, c_v1, c_fp, c_sk], dim=1)
+                pol_pre = (outp, outg)
+                val_pre = (outv1, outfp, outsk)
             out_policy = self.policy_head(
                 out, mask=mask_fp32, mask_sum_hw=mask_sum_hw_fp32, mask_sum=mask_sum_fp32, extra_outputs=None,
+                precomputed_conv1=pol_pre,
             )
             (
                 out_value,
@@ -4532,6 +4588,7 @@ class Model(torch.nn.Module):
             ) = self.value_head(
                 out, mask=mask_fp32, mask_sum_hw=mask_sum_hw_fp32, mask_sum=mask_sum_fp32,
                 input_global=input_global_fp32, extra_outputs=None,
+                precomputed_conv1=val_pre,
             )
         return ((
             out_policy,
