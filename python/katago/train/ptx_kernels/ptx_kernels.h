@@ -104,4 +104,61 @@ void launch_muon_apply_floored_wd(
     double weight_decay,
     cudaStream_t stream);
 
+// --- Fused Blackwell PTX SwiGLU (BF16 x: (M, K), w13: (2N, K), h/dh: (M, N), d13: (M, 2N)) ---
+void launch_swiglu_fwd_bf16(
+    const at::Tensor& x,
+    const at::Tensor& w13,
+    at::Tensor& h,
+    cudaStream_t stream);
+
+void launch_swiglu_bwd_intermediates_bf16(
+    const at::Tensor& x,
+    const at::Tensor& w13,
+    const at::Tensor& dh,
+    at::Tensor& d13,
+    cudaStream_t stream);
+
+// --- Fused Packed 2D RoPE + optional QK-Norm + Varlen Board Attention (D=32, BF16) ---
+void launch_fused_rope_attn_packed_fwd_bf16(
+    const at::Tensor& qkv,
+    const at::Tensor& freqs,
+    const c10::optional<at::Tensor>& qw,
+    const c10::optional<at::Tensor>& kw,
+    const at::Tensor& pos,
+    const at::Tensor& cu_seqlens,
+    float eps,
+    int pos_len,
+    int num_heads,
+    int max_seqlen,
+    float scale,
+    int norm_batch,
+    at::Tensor& o_thd,
+    at::Tensor& lse,
+    at::Tensor& qn2,
+    at::Tensor& kn2,
+    cudaStream_t stream);
+
+void launch_fused_rope_attn_packed_bwd_bf16(
+    const at::Tensor& do_thd,
+    const at::Tensor& qkv,
+    const at::Tensor& freqs,
+    const c10::optional<at::Tensor>& qw,
+    const c10::optional<at::Tensor>& kw,
+    const at::Tensor& pos,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& o_thd,
+    const at::Tensor& lse,
+    const c10::optional<at::Tensor>& gqn2,
+    const c10::optional<at::Tensor>& gkn2,
+    float eps,
+    int pos_len,
+    int num_heads,
+    int max_seqlen,
+    float scale,
+    at::Tensor& grad_qkv,
+    at::Tensor& grad_freqs,
+    c10::optional<at::Tensor>& grad_qw,
+    c10::optional<at::Tensor>& grad_kw,
+    cudaStream_t stream);
+
 }  // namespace katago_ptx

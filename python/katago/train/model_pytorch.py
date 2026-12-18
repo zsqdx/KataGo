@@ -54,25 +54,24 @@ FUSED_ROPE_PENALTY_NORMS = env_flag("KATAGO_FUSED_ROPE_PENALTY_NORMS", default=T
 # - KATAGO_ADDMM_RESIDUAL: fuse inner transformer residual adds into out_proj / ffn_linear2 via torch.addmm.
 FUSED_RMSNORM = env_flag("KATAGO_FUSED_RMSNORM", default=True)
 PTX_KERNELS = env_flag("KATAGO_PTX_KERNELS", default=True)
+PTX_SWIGLU = env_flag("KATAGO_PTX_SWIGLU", default=False)
+PTX_FUSED_ROPE_ATTN = env_flag("KATAGO_PTX_FUSED_ROPE_ATTN", default=True)
 VARLEN_FA2 = env_flag("KATAGO_VARLEN_FA2", default=False)
 RMSNORM_CAST_WEIGHT = env_flag("KATAGO_RMSNORM_CAST_WEIGHT", default=False)
 ADDMM_RESIDUAL = env_flag("KATAGO_ADDMM_RESIDUAL", default=False)
 AMP_NORMMASK = env_flag("KATAGO_AMP_NORMMASK", default=False)
 FUSED_HEAD_CONV1 = env_flag("KATAGO_FUSED_HEAD_CONV1", default=False)
 
-_PTX_KERNELS_MOD = False  # False = uninitialized, None = unavailable, module = ready
+_PTX_KERNELS_MOD = None
+if PTX_KERNELS:
+    try:
+        from . import ptx_kernels as _pm
+        if _pm.is_available():
+            _PTX_KERNELS_MOD = _pm
+    except Exception:
+        _PTX_KERNELS_MOD = None
 
 def _get_ptx_kernels():
-    global _PTX_KERNELS_MOD
-    if _PTX_KERNELS_MOD is False:
-        if not PTX_KERNELS:
-            _PTX_KERNELS_MOD = None
-        else:
-            try:
-                from . import ptx_kernels as _pm
-                _PTX_KERNELS_MOD = _pm if _pm.is_available() else None
-            except Exception:
-                _PTX_KERNELS_MOD = None
     return _PTX_KERNELS_MOD
 
 def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
@@ -2569,6 +2568,56 @@ class TransformerAttentionBlock(torch.nn.Module):
         if self.fused_qkv_proj:
             qkv_weight = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
             qkv = torch.nn.functional.linear(x_norm, qkv_weight)
+            wants_attn_weights_early = (
+                extra_outputs is not None
+                and self.name+".attn_weights" in extra_outputs.requested
+            )
+            ptx_fused = _get_ptx_kernels() if (
+                PTX_FUSED_ROPE_ATTN
+                and packed is not None
+                and use_fused_rope
+                and not wants_attn_weights_early
+                and qkv.dtype == torch.bfloat16
+                and self.q_head_dim == 32
+                and self.v_head_dim == 32
+                and (FUSED_QK_NORM or not self.use_qk_norm)
+            ) else None
+            if ptx_fused is not None:
+                scale = 1.0 / math.sqrt(self.q_head_dim)
+                o_thd, _lse, ub_qnorm2, ub_knorm2 = ptx_fused.fused_rope_attn_packed(
+                    qkv,
+                    self.rope_freqs,
+                    self.q_norm.weight if self.use_qk_norm else None,
+                    self.k_norm.weight if self.use_qk_norm else None,
+                    packed.pos,
+                    packed.cu_seqlens,
+                    float(self.q_norm.eps) if self.use_qk_norm else 0.0,
+                    self.pos_len,
+                    self.num_heads,
+                    packed.max_seqlen,
+                    scale,
+                    penalty_norm_batch,
+                )
+                if block_shared_data is not None and ATTN_LOGIT_UB in block_shared_data:
+                    block_shared_data[ATTN_LOGIT_UB]["ubs"].append(
+                        scale * torch.sqrt((ub_qnorm2.amax(dim=-1) * ub_knorm2.amax(dim=-1)).clamp(min=1.0))
+                    )
+                attn_output = o_thd.reshape(batch_size, seq_len, self.num_heads * self.v_head_dim)
+                if residual_out is not None and input_was_seq and self.out_proj.bias is None:
+                    attn_output = torch.addmm(
+                        residual_out.reshape(-1, channels),
+                        attn_output.reshape(-1, self.num_heads * self.v_head_dim),
+                        self.out_proj.weight.t(),
+                    ).view(batch_size, seq_len, channels)
+                else:
+                    attn_output = self.out_proj(attn_output)
+                    if residual_out is not None and input_was_seq:
+                        attn_output = attn_output + residual_out
+                if extra_outputs is not None:
+                    extra_outputs.report(self.name+".out", attn_output)
+                if residual_in is not None:
+                    return attn_output, x_in
+                return attn_output
             if use_fused_rope and self.use_qk_norm and FUSED_QK_NORM:
                 ptx = _get_ptx_kernels() if (packed_pos is not None and not use_varlen_fa2 and qkv.dtype == torch.bfloat16 and self.q_head_dim == 32 and self.v_head_dim == 32) else None
                 if ptx is not None:
@@ -2951,13 +3000,21 @@ class TransformerFFNBlock(torch.nn.Module):
             ):
                 fused_kernel_dtype = torch.get_autocast_dtype("cuda")
             if fused_kernel_dtype is not None:
-                from .fused_swiglu import fused_swiglu
-                x1 = fused_swiglu(
-                    xn.to(fused_kernel_dtype),
-                    self.ffn_linear1.weight.to(fused_kernel_dtype),
-                    self.ffn_linear_gate.weight.to(fused_kernel_dtype),
-                    persistent=self.fused_swiglu_persistent,
-                )
+                ptx = _get_ptx_kernels() if (PTX_SWIGLU and fused_kernel_dtype == torch.bfloat16) else None
+                if ptx is not None:
+                    x1 = ptx.swiglu(
+                        xn.to(fused_kernel_dtype),
+                        self.ffn_linear1.weight.to(fused_kernel_dtype),
+                        self.ffn_linear_gate.weight.to(fused_kernel_dtype),
+                    )
+                else:
+                    from .fused_swiglu import fused_swiglu
+                    x1 = fused_swiglu(
+                        xn.to(fused_kernel_dtype),
+                        self.ffn_linear1.weight.to(fused_kernel_dtype),
+                        self.ffn_linear_gate.weight.to(fused_kernel_dtype),
+                        persistent=self.fused_swiglu_persistent,
+                    )
             else:
                 if self.fused_gate_proj:
                     w13 = torch.cat([self.ffn_linear1.weight, self.ffn_linear_gate.weight], dim=0)

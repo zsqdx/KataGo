@@ -60,6 +60,12 @@ if [[ -f "${PERF_CONFIG}" ]]; then
 fi
 export KATAGO_PACKED_TOKENS="${KATAGO_PACKED_TOKENS:-1}"
 export KATAGO_PTX_KERNELS="${KATAGO_PTX_KERNELS:-1}"
+export KATAGO_PTX_SWIGLU="${KATAGO_PTX_SWIGLU:-0}"
+export KATAGO_PTX_FUSED_ROPE_ATTN="${KATAGO_PTX_FUSED_ROPE_ATTN:-1}"
+if [[ -d /usr/local/cuda-12.9/bin ]]; then
+  export CUDA_HOME="/usr/local/cuda-12.9"
+  export PATH="/usr/local/cuda-12.9/bin:${PATH}"
+fi
 export KATAGO_FUSED_QK_NORM="${KATAGO_FUSED_QK_NORM:-1}"
 export KATAGO_FUSED_RMSNORM="${KATAGO_FUSED_RMSNORM:-1}"
 export KATAGO_FUSED_SWIGLU_PERSISTENT="${KATAGO_FUSED_SWIGLU_PERSISTENT:-1}"
@@ -85,8 +91,11 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
-echo "=== 4. Launch 8xB200 training (${MODEL_KIND}, batch=${BATCH_SIZE}/gpu, max=${MAX_TRAINING_SAMPLES}) ==="
+echo "=== 4. Pre-build PTX extension once & launch 8xB200 training (${MODEL_KIND}, batch=${BATCH_SIZE}/gpu, max=${MAX_TRAINING_SAMPLES}) ==="
 cd "${ROOT_DIR}/python"
+if [[ "${KATAGO_PTX_KERNELS}" == "1" ]]; then
+  python3 -m katago.train.ptx_kernels.build_ptx_ext
+fi
 python3 -u train.py \
   -traindir "${TRAIN_DIR}" \
   -datadir "${DATA_DIR}" \

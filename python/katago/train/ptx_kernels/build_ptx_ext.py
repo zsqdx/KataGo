@@ -26,6 +26,8 @@ _SOURCE_NAMES = (
     "muon_apply_ptx.cu",
     "board_attn_ptx.cu",
     "rope_qkn_ptx.cu",
+    "swiglu_ptx.cu",
+    "fused_rope_attn_ptx.cu",
 )
 _HEADER_NAMES = ("ptx_kernels.h",)
 
@@ -230,6 +232,10 @@ def main() -> None:
         "rope_qkn_packed_fwd",
         "rope_qkn_packed_bwd",
         "muon_apply_floored_wd",
+        "swiglu_fwd",
+        "swiglu_bwd_intermediates",
+        "fused_rope_attn_packed_fwd",
+        "fused_rope_attn_packed_bwd",
     )
     for op_name in ops:
         if not hasattr(torch.ops.katago_ptx, op_name):

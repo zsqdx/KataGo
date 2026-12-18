@@ -352,6 +352,191 @@ void muon_apply_floored_wd_cuda(
         params_vec, updates_vec, scales_vec, floors_vec, lr, weight_decay, stream);
 }
 
+at::Tensor swiglu_fwd_cuda(
+    const at::Tensor& x,
+    const at::Tensor& w13) {
+    TORCH_CHECK(x.is_cuda() && w13.is_cuda(),
+                "katago_ptx::swiglu_fwd: x and w13 must be CUDA tensors");
+    const c10::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    at::Tensor x_c = x.contiguous();
+    at::Tensor w13_c = w13.contiguous();
+    TORCH_CHECK(w13_c.dim() == 2 && (w13_c.size(0) & 1) == 0,
+                "katago_ptx::swiglu_fwd: w13 must have shape (2*N, K)");
+    const int64_t M = x_c.size(0);
+    const int64_t N = w13_c.size(0) >> 1;
+    at::Tensor h = at::empty({M, N}, x_c.options());
+    if (M > 0 && N > 0) {
+        launch_swiglu_fwd_bf16(x_c, w13_c, h, stream);
+    }
+    return h;
+}
+
+at::Tensor swiglu_bwd_intermediates_cuda(
+    const at::Tensor& x,
+    const at::Tensor& w13,
+    const at::Tensor& dh) {
+    TORCH_CHECK(x.is_cuda() && w13.is_cuda() && dh.is_cuda(),
+                "katago_ptx::swiglu_bwd_intermediates: inputs must be CUDA tensors");
+    const c10::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+    at::Tensor x_c = x.contiguous();
+    at::Tensor w13_c = w13.contiguous();
+    at::Tensor dh_c = dh.contiguous();
+    const int64_t M = x_c.size(0);
+    const int64_t N2 = w13_c.size(0);
+    at::Tensor d13 = at::empty({M, N2}, x_c.options());
+    if (M > 0 && N2 > 0) {
+        launch_swiglu_bwd_intermediates_bf16(x_c, w13_c, dh_c, d13, stream);
+    }
+    return d13;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_rope_attn_packed_fwd_cuda(
+    const at::Tensor& qkv,
+    const at::Tensor& freqs,
+    const c10::optional<at::Tensor>& qw,
+    const c10::optional<at::Tensor>& kw,
+    const at::Tensor& pos,
+    const at::Tensor& cu_seqlens,
+    double eps,
+    int64_t pos_len,
+    int64_t num_heads,
+    int64_t max_seqlen,
+    double scale,
+    int64_t norm_batch) {
+    TORCH_CHECK(qkv.is_cuda() && freqs.is_cuda() && pos.is_cuda() && cu_seqlens.is_cuda(),
+                "katago_ptx::fused_rope_attn_packed_fwd: inputs must be CUDA tensors");
+    const c10::cuda::OptionalCUDAGuard device_guard(qkv.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(qkv.device().index()).stream();
+
+    at::Tensor qkv_c = qkv.contiguous();
+    at::Tensor freqs_f = to_contig_f32(freqs);
+    at::Tensor pos_c = pos.contiguous();
+    at::Tensor cu_c = cu_seqlens.contiguous();
+
+    c10::optional<at::Tensor> qw_opt = c10::nullopt;
+    c10::optional<at::Tensor> kw_opt = c10::nullopt;
+    if (qw.has_value() && qw->defined()) {
+        TORCH_CHECK(kw.has_value() && kw->defined(),
+                    "katago_ptx::fused_rope_attn_packed_fwd: qw and kw must both be set");
+        qw_opt = to_contig_f32(*qw);
+        kw_opt = to_contig_f32(*kw);
+    }
+
+    const int64_t T = qkv_c.size(1);
+    const int64_t num_pos = pos_len * pos_len;
+    at::Tensor o_thd = at::empty({1, T, num_heads, 32}, qkv_c.options());
+    at::Tensor lse = at::empty({1, num_heads, T}, qkv_c.options().dtype(at::kFloat));
+    at::Tensor qn2 = (T > 0)
+        ? at::empty({norm_batch, num_heads, num_pos}, qkv_c.options().dtype(at::kFloat))
+        : at::zeros({norm_batch, num_heads, num_pos}, qkv_c.options().dtype(at::kFloat));
+    at::Tensor kn2 = (T > 0)
+        ? at::empty({norm_batch, num_heads, num_pos}, qkv_c.options().dtype(at::kFloat))
+        : at::zeros({norm_batch, num_heads, num_pos}, qkv_c.options().dtype(at::kFloat));
+
+    if (T > 0) {
+        launch_fused_rope_attn_packed_fwd_bf16(
+            qkv_c, freqs_f, qw_opt, kw_opt, pos_c, cu_c,
+            static_cast<float>(eps),
+            static_cast<int>(pos_len),
+            static_cast<int>(num_heads),
+            static_cast<int>(max_seqlen),
+            static_cast<float>(scale),
+            static_cast<int>(norm_batch),
+            o_thd, lse, qn2, kn2, stream);
+    }
+    return std::make_tuple(o_thd, lse, qn2, kn2);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_rope_attn_packed_bwd_cuda(
+    const at::Tensor& do_thd,
+    const at::Tensor& qkv,
+    const at::Tensor& freqs,
+    const c10::optional<at::Tensor>& qw,
+    const c10::optional<at::Tensor>& kw,
+    const at::Tensor& pos,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& o_thd,
+    const at::Tensor& lse,
+    const c10::optional<at::Tensor>& gqn2,
+    const c10::optional<at::Tensor>& gkn2,
+    double eps,
+    int64_t pos_len,
+    int64_t num_heads,
+    int64_t max_seqlen,
+    double scale) {
+    TORCH_CHECK(do_thd.is_cuda() && qkv.is_cuda() && freqs.is_cuda() && pos.is_cuda() &&
+                    cu_seqlens.is_cuda() && o_thd.is_cuda() && lse.is_cuda(),
+                "katago_ptx::fused_rope_attn_packed_bwd: inputs must be CUDA tensors");
+    const c10::cuda::OptionalCUDAGuard device_guard(qkv.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(qkv.device().index()).stream();
+
+    const bool has_qkn = qw.has_value() && qw->defined();
+    at::Tensor qkv_c = qkv.contiguous();
+    const int64_t T = qkv_c.size(1);
+    at::Tensor grad_qkv = at::empty_like(qkv_c, at::MemoryFormat::Contiguous);
+    if (T == 0) {
+        return std::make_tuple(
+            grad_qkv,
+            at::zeros_like(freqs, at::MemoryFormat::Contiguous),
+            has_qkn ? at::zeros_like(*qw, at::MemoryFormat::Contiguous) : at::empty({0}, freqs.options()),
+            has_qkn ? at::zeros_like(*kw, at::MemoryFormat::Contiguous) : at::empty({0}, freqs.options()));
+    }
+
+    at::Tensor do_c = do_thd.contiguous();
+    at::Tensor o_c = o_thd.contiguous();
+    at::Tensor lse_f = to_contig_f32(lse);
+    at::Tensor freqs_f = to_contig_f32(freqs);
+    at::Tensor pos_c = pos.contiguous();
+    at::Tensor cu_c = cu_seqlens.contiguous();
+
+    c10::optional<at::Tensor> qw_opt = c10::nullopt;
+    c10::optional<at::Tensor> kw_opt = c10::nullopt;
+    c10::optional<at::Tensor> grad_qw_opt = c10::nullopt;
+    c10::optional<at::Tensor> grad_kw_opt = c10::nullopt;
+    if (has_qkn) {
+        TORCH_CHECK(kw.has_value() && kw->defined(),
+                    "katago_ptx::fused_rope_attn_packed_bwd: qw and kw must both be set");
+        qw_opt = to_contig_f32(*qw);
+        kw_opt = to_contig_f32(*kw);
+        grad_qw_opt = at::empty(qw_opt->sizes(), qw_opt->options());
+        grad_kw_opt = at::empty(kw_opt->sizes(), kw_opt->options());
+    }
+
+    c10::optional<at::Tensor> gqn2_opt = c10::nullopt;
+    c10::optional<at::Tensor> gkn2_opt = c10::nullopt;
+    if (gqn2.has_value() && gqn2->defined() && gqn2->numel() > 0 && gqn2->size(0) > 0) {
+        gqn2_opt = to_contig_f32(*gqn2);
+    }
+    if (gkn2.has_value() && gkn2->defined() && gkn2->numel() > 0 && gkn2->size(0) > 0) {
+        gkn2_opt = to_contig_f32(*gkn2);
+    }
+
+    at::Tensor grad_freqs_f = at::empty(freqs_f.sizes(), freqs_f.options());
+
+    launch_fused_rope_attn_packed_bwd_bf16(
+        do_c, qkv_c, freqs_f, qw_opt, kw_opt, pos_c, cu_c, o_c, lse_f,
+        gqn2_opt, gkn2_opt,
+        static_cast<float>(eps),
+        static_cast<int>(pos_len),
+        static_cast<int>(num_heads),
+        static_cast<int>(max_seqlen),
+        static_cast<float>(scale),
+        grad_qkv, grad_freqs_f, grad_qw_opt, grad_kw_opt, stream);
+
+    at::Tensor grad_freqs = (freqs.scalar_type() == at::kFloat) ? grad_freqs_f : grad_freqs_f.to(freqs.scalar_type());
+    at::Tensor grad_qw = has_qkn
+        ? ((qw->scalar_type() == at::kFloat) ? *grad_qw_opt : grad_qw_opt->to(qw->scalar_type()))
+        : at::empty({0}, freqs.options());
+    at::Tensor grad_kw = has_qkn
+        ? ((kw->scalar_type() == at::kFloat) ? *grad_kw_opt : grad_kw_opt->to(kw->scalar_type()))
+        : at::empty({0}, freqs.options());
+    return std::make_tuple(grad_qkv, grad_freqs, grad_qw, grad_kw);
+}
+
 }  // namespace
 }  // namespace katago_ptx
 
@@ -364,6 +549,10 @@ TORCH_LIBRARY(katago_ptx, m) {
     m.def("rope_qkn_packed_fwd(Tensor qkv, Tensor freqs, Tensor qw, Tensor kw, Tensor pos, float eps, int pos_len, int num_heads, int head_dim, int v_head_dim, int norm_batch) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("rope_qkn_packed_bwd(Tensor gq, Tensor gk, Tensor gv, Tensor? gqn2, Tensor? gkn2, Tensor qkv, Tensor freqs, Tensor qw, Tensor kw, Tensor pos, float eps, int pos_len, int num_heads, int head_dim, int v_head_dim) -> (Tensor, Tensor, Tensor, Tensor)");
     m.def("muon_apply_floored_wd(Tensor(a!)[] params, Tensor[] updates, float[] scales, Tensor?[] floors, float lr, float weight_decay) -> ()");
+    m.def("swiglu_fwd(Tensor x, Tensor w13) -> Tensor");
+    m.def("swiglu_bwd_intermediates(Tensor x, Tensor w13, Tensor dh) -> Tensor");
+    m.def("fused_rope_attn_packed_fwd(Tensor qkv, Tensor freqs, Tensor? qw, Tensor? kw, Tensor pos, Tensor cu_seqlens, float eps, int pos_len, int num_heads, int max_seqlen, float scale, int norm_batch) -> (Tensor, Tensor, Tensor, Tensor)");
+    m.def("fused_rope_attn_packed_bwd(Tensor do_thd, Tensor qkv, Tensor freqs, Tensor? qw, Tensor? kw, Tensor pos, Tensor cu_seqlens, Tensor o_thd, Tensor lse, Tensor? gqn2, Tensor? gkn2, float eps, int pos_len, int num_heads, int max_seqlen, float scale) -> (Tensor, Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(katago_ptx, CUDA, m) {
@@ -375,6 +564,10 @@ TORCH_LIBRARY_IMPL(katago_ptx, CUDA, m) {
     m.impl("rope_qkn_packed_fwd", &katago_ptx::rope_qkn_packed_fwd_cuda);
     m.impl("rope_qkn_packed_bwd", &katago_ptx::rope_qkn_packed_bwd_cuda);
     m.impl("muon_apply_floored_wd", &katago_ptx::muon_apply_floored_wd_cuda);
+    m.impl("swiglu_fwd", &katago_ptx::swiglu_fwd_cuda);
+    m.impl("swiglu_bwd_intermediates", &katago_ptx::swiglu_bwd_intermediates_cuda);
+    m.impl("fused_rope_attn_packed_fwd", &katago_ptx::fused_rope_attn_packed_fwd_cuda);
+    m.impl("fused_rope_attn_packed_bwd", &katago_ptx::fused_rope_attn_packed_bwd_cuda);
 }
 
 #ifdef TORCH_EXTENSION_NAME

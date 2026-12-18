@@ -150,6 +150,72 @@ def _register_torch_library_hooks() -> None:
     ) -> None:
         return None
 
+    @torch.library.register_fake("katago_ptx::swiglu_fwd")
+    def _fake_swiglu_fwd(x: torch.Tensor, w13: torch.Tensor) -> torch.Tensor:
+        return x.new_empty((x.shape[0], w13.shape[0] // 2))
+
+    @torch.library.register_fake("katago_ptx::swiglu_bwd_intermediates")
+    def _fake_swiglu_bwd_intermediates(
+        x: torch.Tensor, w13: torch.Tensor, dh: torch.Tensor
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], w13.shape[0]))
+
+    @torch.library.register_fake("katago_ptx::fused_rope_attn_packed_fwd")
+    def _fake_fused_rope_attn_packed_fwd(
+        qkv: torch.Tensor,
+        freqs: torch.Tensor,
+        qw: Optional[torch.Tensor],
+        kw: Optional[torch.Tensor],
+        pos: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        eps: float,
+        pos_len: int,
+        num_heads: int,
+        max_seqlen: int,
+        scale: float,
+        norm_batch: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        b, t, _ = qkv.shape
+        o_thd = qkv.new_empty((b, t, num_heads, 32))
+        lse = qkv.new_empty((b, num_heads, t), dtype=torch.float32)
+        n2_shape = (norm_batch, num_heads, pos_len * pos_len)
+        qn2 = qkv.new_empty(n2_shape, dtype=torch.float32)
+        kn2 = qkv.new_empty(n2_shape, dtype=torch.float32)
+        return o_thd, lse, qn2, kn2
+
+    @torch.library.register_fake("katago_ptx::fused_rope_attn_packed_bwd")
+    def _fake_fused_rope_attn_packed_bwd(
+        do_thd: torch.Tensor,
+        qkv: torch.Tensor,
+        freqs: torch.Tensor,
+        qw: Optional[torch.Tensor],
+        kw: Optional[torch.Tensor],
+        pos: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        o_thd: torch.Tensor,
+        lse: torch.Tensor,
+        gqn2: Optional[torch.Tensor],
+        gkn2: Optional[torch.Tensor],
+        eps: float,
+        pos_len: int,
+        num_heads: int,
+        max_seqlen: int,
+        scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        grad_qkv = torch.empty_like(qkv, memory_format=torch.contiguous_format)
+        grad_freqs = torch.empty_like(freqs, memory_format=torch.contiguous_format)
+        grad_qw = (
+            torch.empty_like(qw, memory_format=torch.contiguous_format)
+            if qw is not None
+            else freqs.new_empty((0,))
+        )
+        grad_kw = (
+            torch.empty_like(kw, memory_format=torch.contiguous_format)
+            if kw is not None
+            else freqs.new_empty((0,))
+        )
+        return grad_qkv, grad_freqs, grad_qw, grad_kw
+
     # ---- Autograd registrations ----
 
     def _rmsnorm_setup_ctx(ctx, inputs, output):
@@ -231,6 +297,61 @@ def _register_torch_library_hooks() -> None:
         "katago_ptx::rope_qkn_packed_fwd",
         _rope_qkn_bwd,
         setup_context=_rope_qkn_setup_ctx,
+    )
+
+    def _swiglu_setup_ctx(ctx, inputs, output):
+        x, w13 = inputs
+        ctx.save_for_backward(x, w13)
+
+    def _swiglu_bwd(ctx, dh):
+        x, w13 = ctx.saved_tensors
+        d13 = torch.ops.katago_ptx.swiglu_bwd_intermediates(x, w13, dh)
+        dx = d13 @ w13
+        dw13 = d13.t() @ x
+        return dx, dw13
+
+    torch.library.register_autograd(
+        "katago_ptx::swiglu_fwd",
+        _swiglu_bwd,
+        setup_context=_swiglu_setup_ctx,
+    )
+
+    def _fused_rope_attn_setup_ctx(ctx, inputs, output):
+        (
+            qkv, freqs, qw, kw, pos, cu_seqlens,
+            eps, pos_len, num_heads, max_seqlen, scale, norm_batch,
+        ) = inputs
+        o_thd, lse, qn2, kn2 = output
+        ctx.mark_non_differentiable(lse)
+        if norm_batch == 0:
+            ctx.mark_non_differentiable(qn2, kn2)
+        ctx.save_for_backward(qkv, freqs, qw, kw, pos, cu_seqlens, o_thd, lse)
+        ctx.has_qkn = qw is not None
+        ctx.eps = eps
+        ctx.pos_len = pos_len
+        ctx.num_heads = num_heads
+        ctx.max_seqlen = max_seqlen
+        ctx.scale = scale
+
+    def _fused_rope_attn_bwd(ctx, do_thd, dlse, gqn2, gkn2):
+        qkv, freqs, qw, kw, pos, cu_seqlens, o_thd, lse = ctx.saved_tensors
+        grad_qkv, grad_freqs, grad_qw, grad_kw = torch.ops.katago_ptx.fused_rope_attn_packed_bwd(
+            do_thd, qkv, freqs, qw, kw, pos, cu_seqlens, o_thd, lse,
+            gqn2, gkn2,
+            ctx.eps, ctx.pos_len, ctx.num_heads, ctx.max_seqlen, ctx.scale,
+        )
+        return (
+            grad_qkv,
+            grad_freqs,
+            grad_qw if ctx.has_qkn else None,
+            grad_kw if ctx.has_qkn else None,
+            None, None, None, None, None, None, None, None,
+        )
+
+    torch.library.register_autograd(
+        "katago_ptx::fused_rope_attn_packed_fwd",
+        _fused_rope_attn_bwd,
+        setup_context=_fused_rope_attn_setup_ctx,
     )
 
     _REGISTERED = True
@@ -380,11 +501,40 @@ def muon_apply_floored_wd(
     )
 
 
+def swiglu(x, w1, w2):
+    """Fused Blackwell PTX SwiGLU: silu(x @ w1^T) * (x @ w2^T) for BF16 inputs."""
+    import torch
+
+    _ensure_loaded()
+    lead_shape = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    w13 = torch.cat([w1, w2], dim=0)
+    h = torch.ops.katago_ptx.swiglu_fwd(x2, w13)
+    return h.reshape(*lead_shape, h.shape[-1])
+
+
+def fused_rope_attn_packed(
+    qkv, freqs, qw, kw, pos, cu_seqlens, eps: float, pos_len: int,
+    num_heads: int, max_seqlen: int, scale: float, norm_batch: int = 0,
+):
+    """Single-kernel fused 2D RoPE + optional QK-Norm + Varlen Board Attention returning (o_thd, lse, qn2, kn2)."""
+    import torch
+
+    _ensure_loaded()
+    return torch.ops.katago_ptx.fused_rope_attn_packed_fwd(
+        qkv, freqs, qw, kw, pos, cu_seqlens,
+        float(eps), int(pos_len), int(num_heads), int(max_seqlen), float(scale), int(norm_batch),
+    )
+
+
 __all__ = [
     "add_rmsnorm",
     "board_attn_varlen",
     "board_attn_varlen_fwd",
     "build_ptx_ext",
+    "fused_rope_attn_packed",
     "get_load_error",
     "is_available",
     "load_extension",
@@ -393,4 +543,5 @@ __all__ = [
     "rmsnorm_bwd",
     "rope_qkn_packed",
     "rope_qkn_packed_fwd",
+    "swiglu",
 ]
