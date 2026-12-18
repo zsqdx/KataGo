@@ -2518,6 +2518,8 @@ struct TransformerAttentionBlock {
     ropeNumPairs(0),
     attnKernels(handle->getOrCreateAttnKernels(desc->qHeadDim, desc->vHeadDim))
   {
+    if(desc->useQKNorm)
+      throw StringError(desc->name + ": QK-Norm is not yet supported in OpenCL backend");
 
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -2880,6 +2882,8 @@ BlockStack::BlockStack(
     }
     else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
       TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
+      if(blockDesc->useQKNorm)
+        throw StringError(blockDesc->name + ": QK-Norm is not yet supported in OpenCL backend");
       unique_ptr_void blockPtr = make_unique_void(
         new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen)
       );

@@ -1183,6 +1183,7 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
   const int vHeadDim;
   const bool useRope;
   const bool learnableRope;
+  const bool useQKNorm;
   const int inChannels;
 
   const TransformerRMSNormLayer preLN;
@@ -1195,6 +1196,12 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
   vector<float> ropeCosTable;
   vector<float> ropeSinTable;
   int ropeNumPairs;
+
+  // QK-Norm scales (permuted with getRopeSplitChannel to match qProj/kProj when useRope is true)
+  vector<float> qNormScale;
+  vector<float> kNormScale;
+  float qNormEps;
+  float kNormEps;
 
   TransformerAttentionBlock() = delete;
   TransformerAttentionBlock(const TransformerAttentionBlock&) = delete;
@@ -1210,13 +1217,16 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
       vHeadDim(desc.vHeadDim),
       useRope(desc.useRope),
       learnableRope(desc.learnableRope),
+      useQKNorm(desc.useQKNorm),
       inChannels(desc.qProj.inChannels),
       preLN(desc.preLN),
       qProj(desc.qProj, [&desc](int oc) { return getRopeSplitChannel(desc,oc); }),
       kProj(desc.kProj, [&desc](int oc) { return getRopeSplitChannel(desc,oc); }),
       vProj(desc.vProj),
       outProj(desc.outProj),
-      ropeNumPairs(0)
+      ropeNumPairs(0),
+      qNormEps(0.0f),
+      kNormEps(0.0f)
   {
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -1237,6 +1247,20 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
             ropeSinTable[((size_t)h*seqLen + xy)*ropeNumPairs + p] = sinTable[((size_t)h*ropeNumPairs + p)*seqLen + xy];
           }
         }
+      }
+    }
+    if(useQKNorm) {
+      testAssert(desc.qNorm.weight.size() == (size_t)qHeadDim);
+      testAssert(desc.kNorm.weight.size() == (size_t)qHeadDim);
+      qNormEps = desc.qNorm.epsilon;
+      kNormEps = desc.kNorm.epsilon;
+      qNormScale.resize(qHeadDim);
+      kNormScale.resize(qHeadDim);
+      // Permute scales identically to qProj/kProj so channel c matches its PyTorch weight after applyRope.
+      for(int c = 0; c < qHeadDim; c++) {
+        const int origC = getRopeSplitChannel(desc, c);
+        qNormScale[c] = desc.qNorm.weight[origC];
+        kNormScale[c] = desc.kNorm.weight[origC];
       }
     }
   }
@@ -1267,6 +1291,18 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
           EigenKernels::rotatePairs(ropeNumPairs, row + h * qHeadDim, ropeCosTable.data() + tableIdx, ropeSinTable.data() + tableIdx);
         }
       }
+    }
+  }
+
+  // data is [batch*xy][head][qHeadDim]
+  void applyQKNorm(float* data, const float* scale, float eps, int numBufHeads, int batchSize, int seqLen) const {
+    const size_t totalHeads = (size_t)batchSize * seqLen * numBufHeads;
+    const float invHeadDim = 1.0f / (float)qHeadDim;
+    for(size_t i = 0; i < totalHeads; i++) {
+      float* head = data + i * qHeadDim;
+      const float sumSq = EigenKernels::sumOfSquares(qHeadDim, head);
+      const float invRms = 1.0f / sqrtf(sumSq * invHeadDim + eps);
+      EigenKernels::multScaleRow(qHeadDim, head, invRms, scale, head);
     }
   }
 
@@ -1327,6 +1363,12 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
     if(useRope) {
       applyRope(qBuf.buf, numHeads, batchSize, seqLen);
       applyRope(kBuf.buf, numKVHeads, batchSize, seqLen);
+    }
+
+    // Step 3.5: Apply QK-Norm to Q and K (after RoPE, matching PyTorch)
+    if(useQKNorm) {
+      applyQKNorm(qBuf.buf, qNormScale.data(), qNormEps, numHeads, batchSize, seqLen);
+      applyQKNorm(kBuf.buf, kNormScale.data(), kNormEps, numKVHeads, batchSize, seqLen);
     }
 
     // Step 4: Scaled dot-product attention

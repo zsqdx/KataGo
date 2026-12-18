@@ -4830,3 +4830,235 @@ void customCudaSpatialRMSNormNCHW(
   spatialRMSNormApplyNCHWHalfKernel<<<grid2, threads2, 0, stream>>>(
     in, out, gamma, beta, mask, maskSum, sumSqBuf, totalElems, cSize, xySize, epsilon, activation, numBlocksPerBatch, partialStride);
 }
+
+//--------------------------------------------------------------------------------------------------------------
+// Per-head QK-Norm (RMSNorm over qHeadDim) applied in-place to Q and K after RoPE.
+// One warp/wavefront handles one (token, head) row across both Q (numHeads) and K (numKVHeads).
+// Supports arbitrary row strides (qStride, kvStride) for both packed and combined QKV layouts.
+// Accumulation, normalization, and scaling are performed in FP32; qScale/kScale are FP32[qHeadDim].
+
+__global__
+void applyQKNormKernel(
+  float* qBuf,
+  float* kBuf,
+  const float* __restrict__ qScale,
+  const float* __restrict__ kScale,
+  float qEps,
+  float kEps,
+  size_t totalTokens,
+  int numHeads,
+  int numKVHeads,
+  int qHeadDim,
+  int qStride,
+  int kvStride
+) {
+  const int lane = threadIdx.x % KATAGO_WARP_LANES;
+  const int warpInBlock = threadIdx.x / KATAGO_WARP_LANES;
+  const int warpsPerBlock = blockDim.x / KATAGO_WARP_LANES;
+  const size_t totalWarps = (size_t)gridDim.x * (size_t)warpsPerBlock;
+  const int totalHeadsPerToken = numHeads + numKVHeads;
+  const size_t totalHeadRows = totalTokens * (size_t)totalHeadsPerToken;
+  const float invHeadDim = 1.0f / (float)qHeadDim;
+
+  for(size_t rowIdx = (size_t)blockIdx.x * (size_t)warpsPerBlock + (size_t)warpInBlock;
+      rowIdx < totalHeadRows;
+      rowIdx += totalWarps) {
+    const size_t tok = rowIdx / (size_t)totalHeadsPerToken;
+    const int hCombined = (int)(rowIdx % (size_t)totalHeadsPerToken);
+    const bool isQ = (hCombined < numHeads);
+    const int h = isQ ? hCombined : (hCombined - numHeads);
+    float* rowPtr = isQ
+      ? (qBuf + tok * (size_t)qStride + (size_t)h * (size_t)qHeadDim)
+      : (kBuf + tok * (size_t)kvStride + (size_t)h * (size_t)qHeadDim);
+    const float* scalePtr = isQ ? qScale : kScale;
+    const float eps = isQ ? qEps : kEps;
+
+    if(qHeadDim <= KATAGO_WARP_LANES) {
+      float v = (lane < qHeadDim) ? rowPtr[lane] : 0.0f;
+      float sumSq = warpReduceSumFloat(v * v);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      if(lane < qHeadDim)
+        rowPtr[lane] = v * invRms * scalePtr[lane];
+    }
+    else if(qHeadDim <= 2 * KATAGO_WARP_LANES) {
+      float v0 = rowPtr[lane];
+      int d1 = lane + KATAGO_WARP_LANES;
+      float v1 = (d1 < qHeadDim) ? rowPtr[d1] : 0.0f;
+      float sumSq = warpReduceSumFloat(v0 * v0 + v1 * v1);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      rowPtr[lane] = v0 * invRms * scalePtr[lane];
+      if(d1 < qHeadDim)
+        rowPtr[d1] = v1 * invRms * scalePtr[d1];
+    }
+    else if(qHeadDim <= 4 * KATAGO_WARP_LANES) {
+      float vals[4];
+      float acc = 0.0f;
+      #pragma unroll
+      for(int k = 0; k < 4; k++) {
+        int d = lane + k * KATAGO_WARP_LANES;
+        float v = (d < qHeadDim) ? rowPtr[d] : 0.0f;
+        vals[k] = v;
+        acc += v * v;
+      }
+      float sumSq = warpReduceSumFloat(acc);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      #pragma unroll
+      for(int k = 0; k < 4; k++) {
+        int d = lane + k * KATAGO_WARP_LANES;
+        if(d < qHeadDim)
+          rowPtr[d] = vals[k] * invRms * scalePtr[d];
+      }
+    }
+    else {
+      float acc = 0.0f;
+      for(int d = lane; d < qHeadDim; d += KATAGO_WARP_LANES) {
+        float v = rowPtr[d];
+        acc += v * v;
+      }
+      float sumSq = warpReduceSumFloat(acc);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      for(int d = lane; d < qHeadDim; d += KATAGO_WARP_LANES) {
+        float v = rowPtr[d];
+        rowPtr[d] = v * invRms * scalePtr[d];
+      }
+    }
+  }
+}
+
+__global__
+void applyQKNormHalfKernel(
+  half* qBuf,
+  half* kBuf,
+  const float* __restrict__ qScale,
+  const float* __restrict__ kScale,
+  float qEps,
+  float kEps,
+  size_t totalTokens,
+  int numHeads,
+  int numKVHeads,
+  int qHeadDim,
+  int qStride,
+  int kvStride
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const int lane = threadIdx.x % KATAGO_WARP_LANES;
+  const int warpInBlock = threadIdx.x / KATAGO_WARP_LANES;
+  const int warpsPerBlock = blockDim.x / KATAGO_WARP_LANES;
+  const size_t totalWarps = (size_t)gridDim.x * (size_t)warpsPerBlock;
+  const int totalHeadsPerToken = numHeads + numKVHeads;
+  const size_t totalHeadRows = totalTokens * (size_t)totalHeadsPerToken;
+  const float invHeadDim = 1.0f / (float)qHeadDim;
+
+  for(size_t rowIdx = (size_t)blockIdx.x * (size_t)warpsPerBlock + (size_t)warpInBlock;
+      rowIdx < totalHeadRows;
+      rowIdx += totalWarps) {
+    const size_t tok = rowIdx / (size_t)totalHeadsPerToken;
+    const int hCombined = (int)(rowIdx % (size_t)totalHeadsPerToken);
+    const bool isQ = (hCombined < numHeads);
+    const int h = isQ ? hCombined : (hCombined - numHeads);
+    half* rowPtr = isQ
+      ? (qBuf + tok * (size_t)qStride + (size_t)h * (size_t)qHeadDim)
+      : (kBuf + tok * (size_t)kvStride + (size_t)h * (size_t)qHeadDim);
+    const float* scalePtr = isQ ? qScale : kScale;
+    const float eps = isQ ? qEps : kEps;
+
+    if(qHeadDim <= KATAGO_WARP_LANES) {
+      float v = (lane < qHeadDim) ? __half2float(rowPtr[lane]) : 0.0f;
+      float sumSq = warpReduceSumFloat(v * v);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      if(lane < qHeadDim)
+        rowPtr[lane] = __float2half(v * invRms * scalePtr[lane]);
+    }
+    else if(qHeadDim <= 2 * KATAGO_WARP_LANES) {
+      float v0 = __half2float(rowPtr[lane]);
+      int d1 = lane + KATAGO_WARP_LANES;
+      float v1 = (d1 < qHeadDim) ? __half2float(rowPtr[d1]) : 0.0f;
+      float sumSq = warpReduceSumFloat(v0 * v0 + v1 * v1);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      rowPtr[lane] = __float2half(v0 * invRms * scalePtr[lane]);
+      if(d1 < qHeadDim)
+        rowPtr[d1] = __float2half(v1 * invRms * scalePtr[d1]);
+    }
+    else if(qHeadDim <= 4 * KATAGO_WARP_LANES) {
+      float vals[4];
+      float acc = 0.0f;
+      #pragma unroll
+      for(int k = 0; k < 4; k++) {
+        int d = lane + k * KATAGO_WARP_LANES;
+        float v = (d < qHeadDim) ? __half2float(rowPtr[d]) : 0.0f;
+        vals[k] = v;
+        acc += v * v;
+      }
+      float sumSq = warpReduceSumFloat(acc);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      #pragma unroll
+      for(int k = 0; k < 4; k++) {
+        int d = lane + k * KATAGO_WARP_LANES;
+        if(d < qHeadDim)
+          rowPtr[d] = __float2half(vals[k] * invRms * scalePtr[d]);
+      }
+    }
+    else {
+      float acc = 0.0f;
+      for(int d = lane; d < qHeadDim; d += KATAGO_WARP_LANES) {
+        float v = __half2float(rowPtr[d]);
+        acc += v * v;
+      }
+      float sumSq = warpReduceSumFloat(acc);
+      float invRms = rsqrtf(sumSq * invHeadDim + eps);
+      for(int d = lane; d < qHeadDim; d += KATAGO_WARP_LANES) {
+        float v = __half2float(rowPtr[d]);
+        rowPtr[d] = __float2half(v * invRms * scalePtr[d]);
+      }
+    }
+  }
+#else
+  //Do nothing, FP16 not supported
+#endif
+}
+
+void customCudaApplyQKNorm(
+  float* qBuf, float* kBuf, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, cudaStream_t stream
+) {
+  if(batchSize <= 0 || seqLen <= 0 || qHeadDim <= 0)
+    return;
+  const int totalHeadsPerToken = numHeads + numKVHeads;
+  if(totalHeadsPerToken <= 0)
+    return;
+  const size_t totalTokens = (size_t)batchSize * (size_t)seqLen;
+  const size_t totalHeadRows = totalTokens * (size_t)totalHeadsPerToken;
+  const int threads = 4 * gpuWarpBlockMultiple;
+  const size_t warpsPerBlockHost = (size_t)(threads / gpuWarpBlockMultiple);
+  size_t blocks = (totalHeadRows + warpsPerBlockHost - 1) / warpsPerBlockHost;
+  if(blocks > 65535)
+    blocks = 65535;
+  applyQKNormKernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+    qBuf, kBuf, qScale, kScale, qEps, kEps,
+    totalTokens, numHeads, numKVHeads, qHeadDim, qStride, kvStride
+  );
+}
+
+void customCudaApplyQKNorm(
+  half* qBuf, half* kBuf, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, cudaStream_t stream
+) {
+  if(batchSize <= 0 || seqLen <= 0 || qHeadDim <= 0)
+    return;
+  const int totalHeadsPerToken = numHeads + numKVHeads;
+  if(totalHeadsPerToken <= 0)
+    return;
+  const size_t totalTokens = (size_t)batchSize * (size_t)seqLen;
+  const size_t totalHeadRows = totalTokens * (size_t)totalHeadsPerToken;
+  const int threads = 4 * gpuWarpBlockMultiple;
+  const size_t warpsPerBlockHost = (size_t)(threads / gpuWarpBlockMultiple);
+  size_t blocks = (totalHeadRows + warpsPerBlockHost - 1) / warpsPerBlockHost;
+  if(blocks > 65535)
+    blocks = 65535;
+  applyQKNormHalfKernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+    qBuf, kBuf, qScale, kScale, qEps, kEps,
+    totalTokens, numHeads, numKVHeads, qHeadDim, qStride, kvStride
+  );
+}

@@ -1189,11 +1189,12 @@ void TransformerRMSNormDesc::releaseWeights() {
 
 TransformerAttentionDesc::TransformerAttentionDesc()
   : numHeads(0), numKVHeads(0), qHeadDim(0), vHeadDim(0),
-    useRope(false), learnableRope(false),
+    useRope(false), learnableRope(false), useQKNorm(false),
     ropeNumKVHeads(0), ropeNumPairs(0), ropeTheta(0.0f)
 {}
 
-TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats) {
+TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats, bool hasQKNorm) {
+  useQKNorm = hasQKNorm;
   in >> name;
   if(in.fail())
     throw StringError(name + ": transformer attention block failed to parse name");
@@ -1286,6 +1287,19 @@ TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloat
     }
   }
 
+  if(useQKNorm) {
+    qNorm = TransformerRMSNormDesc(in, binaryFloats);
+    kNorm = TransformerRMSNormDesc(in, binaryFloats);
+    if(qNorm.numChannels != qHeadDim)
+      throw StringError(name + Global::strprintf(": qNorm.numChannels (%d) != qHeadDim (%d)", qNorm.numChannels, qHeadDim));
+    if(kNorm.numChannels != qHeadDim)
+      throw StringError(name + Global::strprintf(": kNorm.numChannels (%d) != qHeadDim (%d)", kNorm.numChannels, qHeadDim));
+    if(!(qNorm.epsilon > 0.0f) || !isfinite(qNorm.epsilon))
+      throw StringError(name + ": qNorm epsilon must be positive and finite");
+    if(!(kNorm.epsilon > 0.0f) || !isfinite(kNorm.epsilon))
+      throw StringError(name + ": kNorm epsilon must be positive and finite");
+  }
+
   if(in.fail())
     throw StringError(name + ": transformer attention block parse failure (istream fail() return true)");
 }
@@ -1302,6 +1316,7 @@ TransformerAttentionDesc& TransformerAttentionDesc::operator=(TransformerAttenti
   vHeadDim = other.vHeadDim;
   useRope = other.useRope;
   learnableRope = other.learnableRope;
+  useQKNorm = other.useQKNorm;
   preLN = std::move(other.preLN);
   qProj = std::move(other.qProj);
   kProj = std::move(other.kProj);
@@ -1311,6 +1326,8 @@ TransformerAttentionDesc& TransformerAttentionDesc::operator=(TransformerAttenti
   ropeNumPairs = other.ropeNumPairs;
   ropeFreqs = std::move(other.ropeFreqs);
   ropeTheta = other.ropeTheta;
+  qNorm = std::move(other.qNorm);
+  kNorm = std::move(other.kNorm);
   return *this;
 }
 
@@ -1321,7 +1338,9 @@ int64_t TransformerAttentionDesc::getNumParameters() const {
     kProj.getNumParameters() +
     vProj.getNumParameters() +
     outProj.getNumParameters() +
-    (int64_t)ropeFreqs.size();  // learnable RoPE frequencies, empty for fixed/no RoPE
+    (int64_t)ropeFreqs.size() +  // learnable RoPE frequencies, empty for fixed/no RoPE
+    qNorm.getNumParameters() +
+    kNorm.getNumParameters();
 }
 
 void TransformerAttentionDesc::releaseWeights() {
@@ -1331,6 +1350,8 @@ void TransformerAttentionDesc::releaseWeights() {
   vProj.releaseWeights();
   outProj.releaseWeights();
   std::vector<float>().swap(ropeFreqs);
+  qNorm.releaseWeights();
+  kNorm.releaseWeights();
 }
 
 void TransformerAttentionDesc::computeRopeCosSin(int nnXLen, int nnYLen, int paddedNNXYLen, std::vector<float>& cosTable, std::vector<float>& sinTable) const {
@@ -1556,8 +1577,9 @@ static void parseResidualBlockStack(
 
       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND, std::move(descPtr));
     }
-    else if(kind == "transformer_attention_block") {
-      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats));
+    else if(kind == "transformer_attention_block" || kind == "transformer_attention_qkn_block") {
+      const bool hasQKNorm = (kind == "transformer_attention_qkn_block");
+      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats, hasQKNorm));
       TransformerAttentionDesc& desc = *((TransformerAttentionDesc*)descPtr.get());
 
       if(desc.qProj.inChannels != trunkNumChannels)

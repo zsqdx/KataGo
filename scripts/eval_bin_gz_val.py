@@ -227,6 +227,9 @@ class TransformerAttentionDesc:
     out_proj: MatMulDesc
     rope_freqs: Optional[np.ndarray]  # (num_kv_heads, q_head_dim // 2, 2) float32
     rope_theta: Optional[float]
+    use_qk_norm: bool = False
+    q_norm: Optional[TransformerRMSNormDesc] = None
+    k_norm: Optional[TransformerRMSNormDesc] = None
     kind: str = "transformer_attention_block"
 
 
@@ -636,7 +639,8 @@ def _parse_block(reader: BinaryModelReader, version: int) -> Any:
             post_act=post_act,
             post_conv=post_conv,
         )
-    if kind == "transformer_attention_block":
+    if kind in ("transformer_attention_block", "transformer_attention_qkn_block"):
+        use_qk_norm = (kind == "transformer_attention_qkn_block")
         name = reader.read_token()
         num_heads = reader.read_int()
         num_kv_heads = reader.read_int()
@@ -667,6 +671,16 @@ def _parse_block(reader: BinaryModelReader, version: int) -> Any:
             else:
                 _rope_theta_name = reader.read_token()
                 rope_theta = reader.read_float()
+        q_norm = None
+        k_norm = None
+        if use_qk_norm:
+            q_norm = _parse_transformer_norm(reader)
+            k_norm = _parse_transformer_norm(reader)
+            if q_norm.num_channels != q_head_dim or k_norm.num_channels != q_head_dim:
+                raise ValueError(
+                    f"{name}: q_norm/k_norm num_channels ({q_norm.num_channels}, {k_norm.num_channels}) "
+                    f"!= q_head_dim ({q_head_dim})"
+                )
         return TransformerAttentionDesc(
             name=name,
             num_heads=num_heads,
@@ -682,6 +696,10 @@ def _parse_block(reader: BinaryModelReader, version: int) -> Any:
             out_proj=out_proj,
             rope_freqs=rope_freqs,
             rope_theta=rope_theta,
+            use_qk_norm=use_qk_norm,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            kind=kind,
         )
     if kind == "transformer_ffn_block":
         name = reader.read_token()
@@ -1033,6 +1051,13 @@ def reconcile_model_config(
         set_field("learnable_rope", a0.learnable_rope)
         if a0.use_rope and not a0.learnable_rope and a0.rope_theta is not None:
             set_field("rope_theta", float(a0.rope_theta))
+        qk_flags = {a.use_qk_norm for a in attns}
+        if len(qk_flags) != 1:
+            raise ValueError("Mixed use_qk_norm across transformer attention blocks is not supported in PyTorch Model")
+        if a0.use_qk_norm:
+            set_field("attention_qk_norm", True)
+        elif cfg.get("attention_qk_norm", False):
+            set_field("attention_qk_norm", False)
     if ffns:
         max_ffn = max(f.ffn_channels for f in ffns)
         set_field("transformer_ffn_channels", max_ffn)
@@ -1075,7 +1100,6 @@ def reconcile_model_config(
     for unsupported_flag in (
         "use_trunk_channel_gate",
         "use_trunk_residual_backout",
-        "attention_qk_norm",
         "inline_registers",
         "transformer_ffn_depthwise_conv",
     ):
@@ -1305,13 +1329,16 @@ def _load_block(
             or block.v_head_dim != bdesc.v_head_dim
             or block.use_rope != bdesc.use_rope
             or block.learnable_rope != bdesc.learnable_rope
+            or block.use_qk_norm != bdesc.use_qk_norm
         ):
             raise ValueError(
                 f"Attention config mismatch at {bdesc.name}: "
                 f"model=(H={block.num_heads}, KV={block.num_kv_heads}, dq={block.q_head_dim}, "
-                f"dv={block.v_head_dim}, rope={block.use_rope}, lrope={block.learnable_rope}) vs "
+                f"dv={block.v_head_dim}, rope={block.use_rope}, lrope={block.learnable_rope}, "
+                f"qkn={block.use_qk_norm}) vs "
                 f".bin.gz=(H={bdesc.num_heads}, KV={bdesc.num_kv_heads}, dq={bdesc.q_head_dim}, "
-                f"dv={bdesc.v_head_dim}, rope={bdesc.use_rope}, lrope={bdesc.learnable_rope})"
+                f"dv={bdesc.v_head_dim}, rope={bdesc.use_rope}, lrope={bdesc.learnable_rope}, "
+                f"qkn={bdesc.use_qk_norm})"
             )
         _load_transformer_norm(block.norm1, bdesc.pre_ln)
         _copy_tensor_checked(block.q_proj.weight, bdesc.q_proj.weight, bdesc.q_proj.name)
@@ -1330,6 +1357,10 @@ def _load_block(
                 )
                 block.cos_cached.copy_(cos_cached)
                 block.sin_cached.copy_(sin_cached)
+        if bdesc.use_qk_norm:
+            assert bdesc.q_norm is not None and bdesc.k_norm is not None
+            _load_transformer_norm(block.q_norm, bdesc.q_norm)
+            _load_transformer_norm(block.k_norm, bdesc.k_norm)
         return
 
     if isinstance(bdesc, TransformerFFNDesc):
@@ -2440,6 +2471,14 @@ def run_self_test(device: torch.device, tol: float = 1e-5) -> None:
         model_kind="b5c384h6nbttflrs-fson-silu-bnh",
         gzip_output=True,
         load_kind="b5c384h6nbttflrs-fson-silu-bnh",
+    )
+
+    # 6. QK-Norm transformer (b10c384h6nbttflrsqkn-fson-silu) loaded via auto config inference
+    _run_case(
+        case_name="b10c384_fson_silu_qkn_auto",
+        model_kind="b10c384h6nbttflrsqkn-fson-silu",
+        gzip_output=True,
+        load_kind="auto",
     )
 
     logging.info("ALL SELF-TESTS PASSED (max abs diff < %.1e across all exported outputs)!", tol)

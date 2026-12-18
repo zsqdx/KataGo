@@ -607,8 +607,6 @@ def main(args):
         write_weights(rmsnorm.weight)
 
     def write_transformer_attention_block(name,block):
-        assert not getattr(block, 'use_qk_norm', False), \
-            f"{name}: QK normalization is not yet supported for export"
         assert not getattr(block, 'use_gab', False), \
             f"{name}: GAB attention bias is not yet supported for export"
         assert not getattr(block, 'use_tab', False), \
@@ -618,7 +616,8 @@ def main(args):
         assert getattr(block, 'num_rw_registers', 0) == 0, \
             f"{name}: RW registers are not yet supported for export"
 
-        writeln("transformer_attention_block")
+        use_qk_norm = bool(getattr(block, 'use_qk_norm', False))
+        writeln("transformer_attention_qkn_block" if use_qk_norm else "transformer_attention_block")
         writeln(name)
         writeln(block.num_heads)
         writeln(block.num_kv_heads)
@@ -646,6 +645,10 @@ def main(args):
                 # Non-learnable: write theta so C++ can recompute
                 writeln(name+".rope_theta")
                 writeln(block.rope_theta)
+
+        if use_qk_norm:
+            write_transformer_norm(name+".q_norm", block.q_norm)
+            write_transformer_norm(name+".k_norm", block.k_norm)
 
     def write_transformer_ffn_block(name,block):
         assert not getattr(block, 'use_depthwise_conv', False), \

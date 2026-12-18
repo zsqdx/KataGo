@@ -120,6 +120,21 @@ void customCudaApplyRoPEQKLearnableRecompute(
   int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, int numPairs, int nnXLen, cudaStream_t stream
 );
 
+//Apply per-head RMSNorm (QK-Norm) in-place to Q and K buffers after RoPE.
+//qBuf has numHeads heads, kBuf has numKVHeads heads, both with qHeadDim channels per head.
+//qStride/kvStride are per-token row strides in elements, allowing Q and K to be interior slices
+//of a combined projection buffer. qScale/kScale are FP32 of length qHeadDim.
+void customCudaApplyQKNorm(
+  float* qBuf, float* kBuf, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, cudaStream_t stream
+);
+void customCudaApplyQKNorm(
+  half* qBuf, half* kBuf, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, cudaStream_t stream
+);
+
 //Scaled dot product attention (online-softmax, tiled). Q/K/V/output are BSHD row-major.
 //mask (can be null) is [batchSize, seqLen].
 void customCudaFlashAttention(

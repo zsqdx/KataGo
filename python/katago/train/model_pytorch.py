@@ -3476,7 +3476,7 @@ def compute_attn_logit_dataless_bounds(model) -> Dict[str, float]:
     norm-preserving rotation. So per query head h (kv head h // n_rep):
       |logit| <= scale * sigma_max(W_q,h) * sigma_max(W_k,h//n_rep) * C * max|gamma|^2
     With qk-norm the per-head RMSNorms bound the head vectors directly instead:
-      |logit| <= scale * d_head * max|gamma_qnorm| * max|gamma_knorm|
+      |logit| <= scale * d_head * max_i|gamma_qnorm,i * gamma_knorm,i|
     The layer bound is the max over heads. Holds for ANY input (including off-board garbage),
     with no data needed. Does NOT include the extra additive logit terms of gab/tab blocks.
     Measured tightness vs actual logits: ~4-7x on layers that exercise their capacity (attention
@@ -3495,9 +3495,10 @@ def compute_attn_logit_dataless_bounds(model) -> Dict[str, float]:
             if isinstance(block, TransformerAttentionBlock):
                 scale = 1.0 / math.sqrt(block.q_head_dim)
                 if block.use_qk_norm:
-                    gq = block.q_norm.weight.abs().max().item()
-                    gk = block.k_norm.weight.abs().max().item()
-                    bounds[block.name] = scale * block.q_head_dim * gq * gk
+                    w_q = block.q_norm.weight.double()
+                    w_k = block.k_norm.weight.double()
+                    max_qk = (w_q * w_k).abs().max().item()
+                    bounds[block.name] = scale * block.q_head_dim * max_qk
                     continue
                 gamma = block.norm1.weight.abs().max().item()
                 d = block.q_head_dim

@@ -286,6 +286,7 @@ struct TransformerAttentionDesc {
   int vHeadDim;
   bool useRope;
   bool learnableRope;
+  bool useQKNorm;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc qProj;
@@ -301,8 +302,12 @@ struct TransformerAttentionDesc {
   // For non-learnable RoPE
   float ropeTheta;
 
+  // For QK-Norm: per-head RMSNorm applied to Q and K after RoPE
+  TransformerRMSNormDesc qNorm;
+  TransformerRMSNormDesc kNorm;
+
   TransformerAttentionDesc();
-  TransformerAttentionDesc(std::istream& in, bool binaryFloats);
+  TransformerAttentionDesc(std::istream& in, bool binaryFloats, bool hasQKNorm = false);
   TransformerAttentionDesc(TransformerAttentionDesc&& other);
 
   TransformerAttentionDesc(const TransformerAttentionDesc&) = delete;

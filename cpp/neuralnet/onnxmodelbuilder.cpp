@@ -811,6 +811,8 @@ struct Builder {
   // channel-last; head ops use [N,heads,S,dim]. maskBiasName is the [N,1,1,S] additive softmax bias.
   string buildTransformerAttentionBlockNhwc(
     const string& inNhwc, const TransformerAttentionDesc& att) {
+    if(att.useQKNorm)
+      throw StringError(att.name + ": QK-Norm is not yet supported in ONNX/TensorRT backend");
     int seqLen = nnXLen * nnYLen;
     int nH = att.numHeads, nKV = att.numKVHeads, hd = att.qHeadDim, vhd = att.vHeadDim;
 
@@ -864,6 +866,8 @@ struct Builder {
   // [N,1,1,S] additive softmax bias.
   string buildTransformerAttentionBlock(
     const string& input, const TransformerAttentionDesc& att, const string& maskName) {
+    if(att.useQKNorm)
+      throw StringError(att.name + ": QK-Norm is not yet supported in ONNX/TensorRT backend");
     int seqLen = nnXLen * nnYLen;
     int nH = att.numHeads, nKV = att.numKVHeads, hd = att.qHeadDim, vhd = att.vHeadDim;
 

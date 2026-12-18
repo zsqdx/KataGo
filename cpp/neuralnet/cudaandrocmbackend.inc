@@ -3129,6 +3129,7 @@ struct TransformerAttentionBlock {
   const int vHeadDim;
   const bool useRope;
   const bool learnableRope;
+  const bool useQKNorm;
   const int inChannels;
 
   const int nnXLen;
@@ -3171,6 +3172,12 @@ struct TransformerAttentionBlock {
   OwnedDeviceBuf ropeEpilogueSin;
   int ropeEpilogueHeadStride;
 
+  // QK-Norm: per-head RMSNorm weights (FP32, unpermuted matching CUDA/ROCm interleaved RoPE order)
+  OwnedDeviceBuf qNormWeightBuf;
+  OwnedDeviceBuf kNormWeightBuf;
+  float qNormEps;
+  float kNormEps;
+
   static bool shouldCombineQKV(CudaHandles* cudaHandles, const TransformerAttentionDesc* desc, bool useFP16) {
 #if defined(DEBUG_INTERMEDIATE_VALUES)
     // The intermediate-value debug prints assume packed per-tensor layouts, so keep them
@@ -3209,7 +3216,7 @@ struct TransformerAttentionBlock {
   // RMSNorm kernel. Without the fused GEMM kernels the fold would gain nothing, so the weights stay as they are.
   static bool foldsPreLNGain(CudaHandles* cudaHandles, const TransformerAttentionDesc* desc, bool useFP16) {
 #ifdef KATAGO_GPU_HIP
-    return cudaHandles->fusedGemmEnabled && shouldCombineQKV(cudaHandles, desc, useFP16);
+    return cudaHandles->fusedGemmEnabled && !desc->useQKNorm && shouldCombineQKV(cudaHandles, desc, useFP16);
 #else
     (void)cudaHandles; (void)desc; (void)useFP16;
     return false;
@@ -3221,7 +3228,7 @@ struct TransformerAttentionBlock {
   // TrunkRowSumSq), and that variant has not lost the timed choice to hipBLAS, which applies preLN
   // first and would leave the statistics unused.
   bool usesTrunkRowSumSq(const CudaHandles* cudaHandles, int batchSize) const {
-    if(!useCombinedQKV || qkvCombinedOutMajorWeights.buf == nullptr || inChannels % 32 != 0)
+    if(useQKNorm || !useCombinedQKV || qkvCombinedOutMajorWeights.buf == nullptr || inChannels % 32 != 0)
       return false;
     const int combinedN = numHeads * qHeadDim + numKVHeads * qHeadDim + numKVHeads * vHeadDim;
     return !rocmFusedGemmChoseHipblas(
@@ -3248,6 +3255,7 @@ struct TransformerAttentionBlock {
     vHeadDim(desc->vHeadDim),
     useRope(desc->useRope),
     learnableRope(desc->learnableRope),
+    useQKNorm(desc->useQKNorm),
     inChannels(desc->qProj.inChannels),
     nnXLen(nnX),
     nnYLen(nnY),
@@ -3264,7 +3272,9 @@ struct TransformerAttentionBlock {
     useCombinedQKV(shouldCombineQKV(cudaHandles, desc, useFP16)),
     ropeNumPairs(0),
     ropeNumKVHeads(0),
-    ropeEpilogueHeadStride(0)
+    ropeEpilogueHeadStride(0),
+    qNormEps(0.0f),
+    kNormEps(0.0f)
   {
     if(!useNHWC) {
       throw StringError("Transformer blocks with NCHW layout are not yet supported by the " KATAGO_GPU_BACKEND_NAME " backend");
@@ -3392,7 +3402,7 @@ struct TransformerAttentionBlock {
         CudaUtils::mallocAndCopyToDevice(name + ":ropeSin", sinTableData.data(), (int)sinTableData.size(), ropeSinTable.buf, useFP16);
       }
 #ifdef KATAGO_GPU_HIP
-      if(useCombinedQKV) {
+      if(useCombinedQKV && !useQKNorm) {
         // computeRopeCosSin's layout is [heads][pairs][positions], heads only when learnable.
         const int seqLen = nnXLen * nnYLen;
         const int tableHeads = learnableRope ? numKVHeads : 1;
@@ -3412,6 +3422,16 @@ struct TransformerAttentionBlock {
         ropeEpilogueHeadStride = learnableRope ? seqLen * ropeNumPairs : 0;
       }
 #endif
+    }
+    if(useQKNorm) {
+      testAssert(desc->qNorm.weight.size() == (size_t)qHeadDim);
+      testAssert(desc->kNorm.weight.size() == (size_t)qHeadDim);
+      qNormEps = desc->qNorm.epsilon;
+      kNormEps = desc->kNorm.epsilon;
+      // Upload in FP32 (unpermuted, matching CUDA/ROCm's interleaved RoPE channel order)
+      // for exact FP32 accumulation and scaling even when usingFP16 is true.
+      CudaUtils::mallocAndCopyToDevice(name + ":qNormWeight", desc->qNorm.weight.data(), qHeadDim, qNormWeightBuf.buf, false);
+      CudaUtils::mallocAndCopyToDevice(name + ":kNormWeight", desc->kNorm.weight.data(), qHeadDim, kNormWeightBuf.buf, false);
     }
   }
 
@@ -3486,7 +3506,7 @@ struct TransformerAttentionBlock {
     const bool useDot2Attention = usingFP16 && cudaHandles->dot2AttentionEnabled && dot2SupportsShape;
     const bool dot2PreferredForShape = rocmDot2PreferredForShape(cudaHandles, numHeads, numKVHeads, qHeadDim, vHeadDim);
     const bool ckWillBeTried = usingFP16 && rocmCkFmhaWillBeTried(cudaHandles, dot2PreferredForShape);
-    const bool fuseRopeIntoDot2Prep = useRope && useDot2Attention && !ckWillBeTried;
+    const bool fuseRopeIntoDot2Prep = useRope && !useQKNorm && useDot2Attention && !ckWillBeTried;
     // The combined layout is chosen at construction only for dot2 attention as the sole consumer.
     testAssert(!useCombinedQKV || (useDot2Attention && !ckWillBeTried));
     RocmAttnRope dot2Rope;
@@ -3567,7 +3587,7 @@ struct TransformerAttentionBlock {
       };
 #ifdef KATAGO_GPU_HIP
       if(qkvCombinedOutMajorWeights.buf != nullptr) {
-        if(maskBuf == NULL) {
+        if(maskBuf == NULL && !useQKNorm) {
           // Exact boards: the GEMM epilogue does the prep's work too (and preLN's, see preLNInQKVGemm),
           // or the hipBLAS candidate runs hipBLAS and those kernels.
           allocDot2Bufs();
@@ -3704,6 +3724,25 @@ struct TransformerAttentionBlock {
               batchSize, seqLen, numKVHeads, numKVHeads, qHeadDim, ropeNumPairs, learnableRope,cudaHandles->stream);
           }
         }
+      }
+      CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+    }
+
+    // Step 3.5: Apply QK-Norm to Q and K (after RoPE, matching PyTorch)
+    if(useQKNorm) {
+      if(!usingFP16) {
+        customCudaApplyQKNorm(
+          (float*)qPtr, (float*)kPtr,
+          (const float*)qNormWeightBuf.buf, (const float*)kNormWeightBuf.buf,
+          qNormEps, kNormEps,
+          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qStrideElts, kvStrideElts, cudaHandles->stream);
+      }
+      else {
+        customCudaApplyQKNorm(
+          (half*)qPtr, (half*)kPtr,
+          (const float*)qNormWeightBuf.buf, (const float*)kNormWeightBuf.buf,
+          qNormEps, kNormEps,
+          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qStrideElts, kvStrideElts, cudaHandles->stream);
       }
       CUDA_ERR(name.c_str(), cudaPeekAtLastError());
     }

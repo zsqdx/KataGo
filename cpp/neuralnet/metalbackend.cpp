@@ -240,6 +240,8 @@ SWTransformerRMSNormDesc transformerRMSNormDescToSwift(const TransformerRMSNormD
 
 /// Convert a transformer attention block description from C++ to Swift
 SWTransformerAttentionBlockDesc transformerAttentionBlockDescToSwift(const TransformerAttentionDesc* desc) {
+  if(desc->useQKNorm)
+    throw StringError(desc->name + ": QK-Norm is not yet supported in Metal backend");
   SWTransformerRMSNormDesc preLN = transformerRMSNormDescToSwift(&desc->preLN);
   SWMatMulLayerDesc qProj = matMulLayerDescToSwift(&desc->qProj);
   SWMatMulLayerDesc kProj = matMulLayerDescToSwift(&desc->kProj);
