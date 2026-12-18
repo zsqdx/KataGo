@@ -1946,6 +1946,7 @@ base_config_of_name = {
 
     # Large transformers, about as heavy or heavier than b40c768nbt
     "b15c1024h16nbt3tflrs": b15c1024h16nbt3tflrs,
+    "b15c1024h16nbt3tflrsqkn": {**b15c1024h16nbt3tflrs, "attention_qk_norm": True},
 
     # EXPERIMENTAL STUFF =============================================================
 
