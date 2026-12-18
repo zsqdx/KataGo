@@ -452,6 +452,9 @@ def trainloop_worker(rank, world_size, args):
     scaler = GradScaler("cuda") if use_amp else None
     step_norm_tracker = trainloop_helpers.StepNormTracker(optimizer)
     gnorm_watcher = trainloop_helpers.GnormWatcher()
+    defer_metrics_sync = trainloop_helpers.get_defer_metrics_sync()
+    metrics_reader = trainloop_helpers.AsyncMetricsReadback() if defer_metrics_sync else None
+    pending_metrics = None
     running_sums = defaultdict(float)
     running_weights = defaultdict(float)
 
@@ -461,12 +464,33 @@ def trainloop_worker(rank, world_size, args):
     # Value only matters in that it should essentially never clip during a throughput benchmark.
     gnorm_cap = (11000.0 if use_muonlike or args["optimizer"] == "adam" else 5500.0) * math.sqrt((batch_size * world_size) / 256.0)
 
+    def finish_pending_metrics():
+        nonlocal pending_metrics
+        if pending_metrics is None:
+            return None
+        handle, p_metrics = pending_metrics
+        pending_metrics = None
+        done = metrics_reader.finish(handle, p_metrics)
+        gnorm_watcher.observe(done, gnorm_cap=gnorm_cap)
+        accumulate_metrics(running_sums, running_weights, done, batch_size, decay=0.999, new_weight=1.0)
+        return done
+
     def one_batch(batch_count):
+        nonlocal pending_metrics
         # Matches train.py: the print-batch extras run when the post-increment batch count hits the print interval.
         is_print_batch = (batch_count + 1) % print_every == 0
         batch = batches[batch_count % len(batches)]
 
         optimizer.zero_grad(set_to_none=True)
+        if raw_model.packed_tokens and "packedIndex" in batch:
+            raw_model._prepacked_tokens = (
+                model_pytorch.PackedTokens(
+                    pos=batch["packedPos"],
+                    cu_seqlens=batch["packedCuSeqlens"],
+                    max_seqlen=pos_len * pos_len,
+                ),
+                batch["packedIndex"],
+            )
         if use_autocast:
             with autocast("cuda", dtype=amp_dtype):
                 model_outputs = ddp_model(
@@ -517,6 +541,10 @@ def trainloop_worker(rank, world_size, args):
 
         trainloop_helpers.clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size)
 
+        readback_handle = None
+        if metrics_reader is not None and not is_print_batch:
+            readback_handle = metrics_reader.start(metrics)
+
         step_norm_tracker.capture(ddp_model, is_print_batch=is_print_batch)
         if scaler is not None:
             scaler.step(optimizer)
@@ -525,6 +553,12 @@ def trainloop_worker(rank, world_size, args):
             optimizer.step()
         step_norm_tracker.record(ddp_model, metrics)
 
+        if readback_handle is not None:
+            finish_pending_metrics()
+            pending_metrics = (readback_handle, metrics)
+            return None
+
+        finish_pending_metrics()
         metrics = trainloop_helpers.detensorify_metrics(metrics)
         gnorm_watcher.observe(metrics, gnorm_cap=gnorm_cap)
         accumulate_metrics(running_sums, running_weights, metrics, batch_size, decay=0.999, new_weight=1.0)
@@ -534,6 +568,7 @@ def trainloop_worker(rank, world_size, args):
     t_warm_start = time.perf_counter()
     for i in range(warmup_iters):
         one_batch(i)
+    finish_pending_metrics()
     torch.cuda.synchronize()
     if world_size > 1:
         torch.distributed.barrier()
@@ -546,10 +581,15 @@ def trainloop_worker(rank, world_size, args):
     t0 = t_prev
     metrics = None
     for i in range(num_iters):
-        metrics = one_batch(warmup_iters + i)
+        res = one_batch(warmup_iters + i)
+        if res is not None:
+            metrics = res
         t_now = time.perf_counter()
         iter_times.append(t_now - t_prev)
         t_prev = t_now
+    flushed = finish_pending_metrics()
+    if flushed is not None:
+        metrics = flushed
     torch.cuda.synchronize()
     if world_size > 1:
         torch.distributed.barrier()
@@ -677,6 +717,14 @@ def load_batch(data_path, batch_size, pos_len, model_config, device, offset=0):
         model_config, batch_binaryInputNCHW, batch_globalInputNC, batch_globalTargetsNC, h_base, h_builder
     )
 
+    packed_index_np, cu_seqlens_np = data_processing_pytorch._compute_packed_layout_np(
+        binaryInputNCHW[:, 0] > 0.5, 0
+    )
+    seq_len_full = pos_len * pos_len
+    packed_index = torch.from_numpy(packed_index_np).to(device)
+    packed_pos = torch.stack([packed_index % seq_len_full, packed_index // seq_len_full]).to(torch.int32)
+    packed_cu_seqlens = torch.from_numpy(cu_seqlens_np).to(device)
+
     batch = dict(
         binaryInputNCHW=batch_binaryInputNCHW.contiguous(),
         globalInputNC=batch_globalInputNC,
@@ -684,6 +732,9 @@ def load_batch(data_path, batch_size, pos_len, model_config, device, offset=0):
         globalTargetsNC=batch_globalTargetsNC,
         scoreDistrN=torch.from_numpy(scoreDistrN).to(device),
         valueTargetsNCHW=torch.from_numpy(valueTargetsNCHW).to(device),
+        packedIndex=packed_index,
+        packedPos=packed_pos,
+        packedCuSeqlens=packed_cu_seqlens,
     )
     if qValueTargetsNCMove is not None:
         batch["qValueTargetsNCMove"] = torch.from_numpy(qValueTargetsNCMove).to(device)

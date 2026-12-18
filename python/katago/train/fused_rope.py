@@ -685,6 +685,213 @@ def _qkn_fwd_impl(
     return q_out, k_out, v_out, qn2, kn2
 
 
+_PACKED_PERSISTENT_QKN_BWD = perf_config.get_setting("KATAGO_FUSED_ROPE_PACKED_PERSISTENT") != "0"
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _get_num_sm(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    n = _SM_COUNT_CACHE.get(idx)
+    if n is None:
+        n = torch.cuda.get_device_properties(idx).multi_processor_count
+        _SM_COUNT_CACHE[idx] = n
+    return n
+
+
+@triton.jit
+def _rope_cos_sin_table_kernel(
+    FREQS, COS_TAB, SIN_TAB,
+    H: tl.constexpr, W: tl.constexpr, P: tl.constexpr, BLOCK_POS: tl.constexpr,
+):
+    h = tl.program_id(0)
+    pb = tl.program_id(1)
+    offs_pos = pb * BLOCK_POS + tl.arange(0, BLOCK_POS)
+    num_pos: tl.constexpr = W * W
+    mask_pos = offs_pos < num_pos
+    offs_p = tl.arange(0, P)
+    fx = tl.load(FREQS + (h * P + offs_p) * 2)
+    fy = tl.load(FREQS + (h * P + offs_p) * 2 + 1)
+    s_x = (offs_pos % W).to(tl.float32)
+    s_y = (offs_pos // W).to(tl.float32)
+    angle = s_x[:, None] * fx[None, :] + s_y[:, None] * fy[None, :]
+    out_off = (h * num_pos + offs_pos[:, None]) * P + offs_p[None, :]
+    tl.store(COS_TAB + out_off, tl.cos(angle), mask=mask_pos[:, None])
+    tl.store(SIN_TAB + out_off, tl.sin(angle), mask=mask_pos[:, None])
+
+
+@triton.jit
+def _rope_qkn_bwd_packed_kernel(
+    GQ, GK, GV, QKV, COS_TAB, SIN_TAB, POS, QW, KW, GRAD_QKV,
+    PARTIALS, PARTIALS_QW, PARTIALS_KW, GQN2, GKN2,
+    S, EPS, NB,
+    gq_sh, gq_ss, gk_sh, gk_ss, gv_sh, gv_ss,
+    H: tl.constexpr, D: tl.constexpr, DV: tl.constexpr, W: tl.constexpr,
+    BLOCK_S: tl.constexpr, HAS_NORMS: tl.constexpr,
+):
+    # Persistent S-loop for packed (B=1, pos is not None) QK-norm RoPE backward:
+    # - Reads precomputed (H, W*W, P) cos/sin table from L1 (468x fewer trig ops on B200).
+    # - Loops over a balanced chunk of S tiles per (head, s_prog), shrinking partials 50x into L2.
+    # - Uses orthogonal cancellation (dtheta = n*(gw1*r0 - gw0*r1), gx = n*R^T(gw) - coef*x) with
+    #   zero intermediate tl.join/tl.split shuffles and skips norm-grad loads on inactive tiles.
+    P: tl.constexpr = D // 2
+    C: tl.constexpr = 2 * H * D + H * DV
+    NUM_POS: tl.constexpr = W * W
+    h = tl.program_id(0)
+    sp = tl.program_id(1)
+    num_sp = tl.num_programs(1)
+    num_tiles = tl.cdiv(S, BLOCK_S)
+    base_tiles = num_tiles // num_sp
+    rem = num_tiles % num_sp
+    tile_start = sp * base_tiles + tl.minimum(sp, rem)
+    tile_end = tile_start + base_tiles + tl.where(sp < rem, 1, 0)
+
+    offs_p = tl.arange(0, P)
+    offs_d = tl.arange(0, D)
+    offs_dv = tl.arange(0, DV)
+
+    qw = tl.load(QW + offs_d)
+    kw = tl.load(KW + offs_d)
+    qw0, qw1 = tl.split(tl.reshape(qw, (P, 2)))
+    kw0, kw1 = tl.split(tl.reshape(kw, (P, 2)))
+
+    gfx = tl.zeros((P,), dtype=tl.float32)
+    gfy = tl.zeros((P,), dtype=tl.float32)
+    dqw0 = tl.zeros((P,), dtype=tl.float32)
+    dqw1 = tl.zeros((P,), dtype=tl.float32)
+    dkw0 = tl.zeros((P,), dtype=tl.float32)
+    dkw1 = tl.zeros((P,), dtype=tl.float32)
+
+    gq_base = GQ + h * gq_sh
+    gk_base = GK + h * gk_sh
+    gv_base = GV + h * gv_sh
+    cs_h_base = h * NUM_POS
+    inv_d = 1.0 / D
+
+    for tile_id in range(tile_start, tile_end):
+        offs_s = tile_id * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < S
+        mask_sd = mask_s[:, None] & (offs_d[None, :] < D)
+        mask_sv = mask_s[:, None] & (offs_dv[None, :] < DV)
+
+        board_pos = tl.load(POS + offs_s, mask=mask_s, other=0)
+        s_x = (board_pos % W).to(tl.float32)
+        s_y = (board_pos // W).to(tl.float32)
+        cs_off = (cs_h_base + board_pos[:, None]) * P + offs_p[None, :]
+        c = tl.load(COS_TAB + cs_off, mask=mask_s[:, None], other=1.0)
+        sn = tl.load(SIN_TAB + cs_off, mask=mask_s[:, None], other=0.0)
+
+        x_off = offs_s[:, None] * C + offs_d[None, :]
+        v_off = offs_s[:, None] * C + offs_dv[None, :]
+
+        if HAS_NORMS:
+            norm_board = tl.load(POS + S + offs_s, mask=mask_s, other=NB)
+            n_ok = mask_s & (norm_board < NB)
+            has_norm_tile = tl.sum(n_ok.to(tl.int32), axis=0) > 0
+            n_off = (norm_board * H + h) * NUM_POS + board_pos
+
+        # Q
+        g = tl.load(gq_base + offs_s[:, None] * gq_ss + offs_d[None, :], mask=mask_sd, other=0.0).to(tl.float32)
+        x = tl.load(QKV + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + EPS)
+        x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
+        g0, g1 = tl.split(tl.reshape(g, (BLOCK_S, P, 2)))
+        r0 = x0 * c - x1 * sn
+        r1 = x0 * sn + x1 * c
+        if HAS_NORMS:
+            if has_norm_tile:
+                gn = tl.load(GQN2 + n_off, mask=n_ok, other=0.0)
+                s_gn = (2.0 * gn * n)[:, None]
+                g0 += s_gn * r0 * qw0[None, :]
+                g1 += s_gn * r1 * qw1[None, :]
+        dqw0 += tl.sum(g0 * r0 * n[:, None], axis=0)
+        dqw1 += tl.sum(g1 * r1 * n[:, None], axis=0)
+        gw0 = g0 * qw0[None, :]
+        gw1 = g1 * qw1[None, :]
+        dtheta = n[:, None] * (gw1 * r0 - gw0 * r1)
+        u0 = gw0 * c + gw1 * sn
+        u1 = gw1 * c - gw0 * sn
+        coef = (n * n * n) * (tl.sum(u0 * x0 + u1 * x1, axis=1) * inv_d)
+        gx = tl.reshape(tl.join(n[:, None] * u0 - coef[:, None] * x0, n[:, None] * u1 - coef[:, None] * x1), (BLOCK_S, D))
+        tl.store(GRAD_QKV + h * D + x_off, gx.to(GRAD_QKV.dtype.element_ty), mask=mask_sd)
+
+        # K
+        g = tl.load(gk_base + offs_s[:, None] * gk_ss + offs_d[None, :], mask=mask_sd, other=0.0).to(tl.float32)
+        x = tl.load(QKV + H * D + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + EPS)
+        x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
+        g0, g1 = tl.split(tl.reshape(g, (BLOCK_S, P, 2)))
+        r0 = x0 * c - x1 * sn
+        r1 = x0 * sn + x1 * c
+        if HAS_NORMS:
+            if has_norm_tile:
+                gn = tl.load(GKN2 + n_off, mask=n_ok, other=0.0)
+                s_gn = (2.0 * gn * n)[:, None]
+                g0 += s_gn * r0 * kw0[None, :]
+                g1 += s_gn * r1 * kw1[None, :]
+        dkw0 += tl.sum(g0 * r0 * n[:, None], axis=0)
+        dkw1 += tl.sum(g1 * r1 * n[:, None], axis=0)
+        gw0 = g0 * kw0[None, :]
+        gw1 = g1 * kw1[None, :]
+        dtheta += n[:, None] * (gw1 * r0 - gw0 * r1)
+        u0 = gw0 * c + gw1 * sn
+        u1 = gw1 * c - gw0 * sn
+        coef = (n * n * n) * (tl.sum(u0 * x0 + u1 * x1, axis=1) * inv_d)
+        gx = tl.reshape(tl.join(n[:, None] * u0 - coef[:, None] * x0, n[:, None] * u1 - coef[:, None] * x1), (BLOCK_S, D))
+        tl.store(GRAD_QKV + H * D + h * D + x_off, gx.to(GRAD_QKV.dtype.element_ty), mask=mask_sd)
+
+        gfx += tl.sum(dtheta * s_x[:, None], axis=0)
+        gfy += tl.sum(dtheta * s_y[:, None], axis=0)
+
+        # V
+        gv = tl.load(gv_base + offs_s[:, None] * gv_ss + offs_dv[None, :], mask=mask_sv, other=0.0)
+        tl.store(GRAD_QKV + 2 * H * D + h * DV + v_off, gv, mask=mask_sv)
+
+    dqw = tl.reshape(tl.join(dqw0, dqw1), (D,))
+    dkw = tl.reshape(tl.join(dkw0, dkw1), (D,))
+    slot = sp * H + h
+    tl.store(PARTIALS + (slot * P + offs_p) * 2, gfx)
+    tl.store(PARTIALS + (slot * P + offs_p) * 2 + 1, gfy)
+    tl.store(PARTIALS_QW + slot * D + offs_d, dqw)
+    tl.store(PARTIALS_KW + slot * D + offs_d, dkw)
+
+
+@triton.jit
+def _rope_qkn_bwd_reduce_kernel(
+    PARTIALS, PARTIALS_QW, PARTIALS_KW, GRAD_FREQS, GRAD_QW, GRAD_KW,
+    NUM_SP, H: tl.constexpr, D: tl.constexpr, BLOCK_SP: tl.constexpr,
+):
+    # Program 0..H-1 reduces grad_freqs[h, P, 2]; program H reduces grad_qw[D] and grad_kw[D].
+    pid = tl.program_id(0)
+    P: tl.constexpr = D // 2
+    if pid < H:
+        h = pid
+        offs_p = tl.arange(0, P)
+        acc_x = tl.zeros((P,), dtype=tl.float32)
+        acc_y = tl.zeros((P,), dtype=tl.float32)
+        for sp0 in range(0, NUM_SP, BLOCK_SP):
+            offs_sp = sp0 + tl.arange(0, BLOCK_SP)
+            mask = offs_sp < NUM_SP
+            base = ((offs_sp[:, None] * H + h) * P + offs_p[None, :]) * 2
+            acc_x += tl.sum(tl.load(PARTIALS + base, mask=mask[:, None], other=0.0), axis=0)
+            acc_y += tl.sum(tl.load(PARTIALS + base + 1, mask=mask[:, None], other=0.0), axis=0)
+        out_base = (h * P + offs_p) * 2
+        tl.store(GRAD_FREQS + out_base, acc_x.to(GRAD_FREQS.dtype.element_ty))
+        tl.store(GRAD_FREQS + out_base + 1, acc_y.to(GRAD_FREQS.dtype.element_ty))
+    else:
+        offs_d = tl.arange(0, D)
+        total_slots = NUM_SP * H
+        acc_q = tl.zeros((D,), dtype=tl.float32)
+        acc_k = tl.zeros((D,), dtype=tl.float32)
+        for s0 in range(0, total_slots, BLOCK_SP):
+            offs_sl = s0 + tl.arange(0, BLOCK_SP)
+            mask = offs_sl < total_slots
+            base = offs_sl[:, None] * D + offs_d[None, :]
+            acc_q += tl.sum(tl.load(PARTIALS_QW + base, mask=mask[:, None], other=0.0), axis=0)
+            acc_k += tl.sum(tl.load(PARTIALS_KW + base, mask=mask[:, None], other=0.0), axis=0)
+        tl.store(GRAD_QW + offs_d, acc_q.to(GRAD_QW.dtype.element_ty))
+        tl.store(GRAD_KW + offs_d, acc_k.to(GRAD_KW.dtype.element_ty))
+
+
 def _qkn_bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, q_weight, k_weight, eps, pos_len, num_heads, head_dim, v_head_dim, pos):
     batch_size, seq_len, total_channels = qkv.shape
     assert total_channels == 2 * num_heads * head_dim + num_heads * v_head_dim
@@ -699,6 +906,50 @@ def _qkn_bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, q_weight, k_weight, eps, p
     gk = unit_last_stride(gk)
     gv = unit_last_stride(gv)
     qkv = qkv.contiguous()
+    freqs32 = freqs.detach().to(torch.float32).contiguous()
+    qw32 = q_weight.detach().to(torch.float32).contiguous()
+    kw32 = k_weight.detach().to(torch.float32).contiguous()
+
+    if _PACKED_PERSISTENT_QKN_BWD and pos is not None and batch_size == 1 and pos_len * pos_len <= 1024:
+        block_s = 64
+        padded_seq = _round_up(seq_len, block_s)
+        for g, last in ((gq, head_dim), (gk, head_dim), (gv, v_head_dim)):
+            _check_int32_addressable(g, (1, num_heads, padded_seq, last))
+        _check_int32_addressable(qkv, (1, padded_seq, total_channels))
+        grad_qkv = torch.empty_like(qkv)
+        if seq_len == 0:
+            return grad_qkv, torch.zeros_like(freqs), torch.zeros_like(q_weight), torch.zeros_like(k_weight)
+        num_pos = pos_len * pos_len
+        cos_tab = torch.empty((num_heads, num_pos, head_dim // 2), dtype=torch.float32, device=qkv.device)
+        sin_tab = torch.empty_like(cos_tab)
+        _rope_cos_sin_table_kernel[(num_heads, triton.cdiv(num_pos, 64))](
+            freqs32, cos_tab, sin_tab, H=num_heads, W=pos_len, P=head_dim // 2, BLOCK_POS=64, num_warps=4,
+        )
+        num_tiles = triton.cdiv(seq_len, block_s)
+        num_sm = _get_num_sm(qkv.device)
+        num_sp = min(num_tiles, max(1, (4 * num_sm) // num_heads))
+        partials = torch.empty((num_sp, num_heads, head_dim // 2, 2), dtype=torch.float32, device=qkv.device)
+        partials_qw = torch.empty((num_sp * num_heads, head_dim), dtype=torch.float32, device=qkv.device)
+        partials_kw = torch.empty((num_sp * num_heads, head_dim), dtype=torch.float32, device=qkv.device)
+        gqn2, gkn2, norm_batch = _norm_grads(gqn2, gkn2, num_heads, num_pos)
+        _rope_qkn_bwd_packed_kernel[(num_heads, num_sp)](
+            gq, gk, gv, qkv, cos_tab, sin_tab, pos, qw32, kw32, grad_qkv,
+            partials, partials_qw, partials_kw,
+            gqn2 if norm_batch > 0 else partials, gkn2 if norm_batch > 0 else partials,
+            seq_len, float(eps), norm_batch,
+            gq.stride(1), gq.stride(2), gk.stride(1), gk.stride(2), gv.stride(1), gv.stride(2),
+            H=num_heads, D=head_dim, DV=v_head_dim, W=pos_len,
+            BLOCK_S=block_s, HAS_NORMS=norm_batch > 0, num_warps=4, num_stages=2,
+        )
+        grad_freqs = torch.empty_like(freqs)
+        grad_qw = torch.empty_like(q_weight)
+        grad_kw = torch.empty_like(k_weight)
+        _rope_qkn_bwd_reduce_kernel[(num_heads + 1,)](
+            partials, partials_qw, partials_kw, grad_freqs, grad_qw, grad_kw,
+            num_sp, H=num_heads, D=head_dim, BLOCK_SP=64, num_warps=4,
+        )
+        return grad_qkv, grad_freqs, grad_qw, grad_kw
+
     cfg = _QKN_BWD_CONFIG
     if pos is not None:
         cfg = dict(cfg, BLOCK_B=1)  # packed sequences have batch size 1
@@ -707,9 +958,6 @@ def _qkn_bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, q_weight, k_weight, eps, p
     for g, last in ((gq, head_dim), (gk, head_dim), (gv, v_head_dim)):
         _check_int32_addressable(g, (padded_batch, num_heads, padded_seq, last))
     _check_int32_addressable(qkv, (padded_batch, padded_seq, total_channels))
-    freqs32 = freqs.detach().to(torch.float32).contiguous()
-    qw32 = q_weight.detach().to(torch.float32).contiguous()
-    kw32 = k_weight.detach().to(torch.float32).contiguous()
 
     num_s_blocks = triton.cdiv(seq_len, cfg["BLOCK_S"])
     num_b_chunks = triton.cdiv(batch_size, cfg["BLOCK_B"])

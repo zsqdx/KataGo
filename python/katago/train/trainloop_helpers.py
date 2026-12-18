@@ -703,8 +703,10 @@ class AsyncMetricsReadback:
     completes while later GPU work is already queued.
     """
 
-    def __init__(self):
-        self.buffers = [None, None]
+    def __init__(self, depth: int = 3):
+        self.depth = max(2, depth)
+        self.buffers = [None] * self.depth
+        self.events = [None] * self.depth
         self.next_buffer = 0
 
     def start(self, metrics):
@@ -712,13 +714,17 @@ class AsyncMetricsReadback:
         if len(tensor_keys) == 0 or not all(metrics[key].is_cuda for key in tensor_keys):
             return None
         stacked = torch.stack([metrics[key].detach().reshape([]).float() for key in tensor_keys])
-        buf = self.buffers[self.next_buffer]
+        idx = self.next_buffer
+        buf = self.buffers[idx]
         if buf is None or buf.numel() != len(tensor_keys):
             buf = torch.empty(len(tensor_keys), dtype=torch.float32).pin_memory()
-            self.buffers[self.next_buffer] = buf
-        self.next_buffer = 1 - self.next_buffer
+            self.buffers[idx] = buf
+        event = self.events[idx]
+        if event is None:
+            event = torch.cuda.Event()
+            self.events[idx] = event
+        self.next_buffer = (idx + 1) % self.depth
         buf.copy_(stacked, non_blocking=True)
-        event = torch.cuda.Event()
         event.record()
         for key in tensor_keys:
             del metrics[key]

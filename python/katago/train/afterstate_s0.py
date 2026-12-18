@@ -318,7 +318,7 @@ def augment_shard_with_s0(
             g_next[:, 29] = 0.0
             g_next[:, 33] = 0.0
 
-            p0_frac = p0[src, m0[src]] / np.maximum(p0_sum[src], 1e-6)
+            p0_frac = p0[src, m0[src]].astype(np.float32) / np.maximum(p0_sum[src].astype(np.float32), np.float32(1e-6))
             s0_w = np.where(p0_frac >= 0.50, np.float32(1.0), np.float32(config.low_p0_weight))
             g_next[:, 25] = g_src[:, 25] * g_src[:, 28] * s0_w * np.float32(config.weight)
 

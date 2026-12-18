@@ -52,6 +52,7 @@ FUSED_ROPE_PENALTY_NORMS = env_flag("KATAGO_FUSED_ROPE_PENALTY_NORMS", default=T
 # - KATAGO_VARLEN_FA2: use PyTorch native FlashAttention-2 varlen_attn in THD layout with zero-transpose fused_rope.
 # - KATAGO_RMSNORM_CAST_WEIGHT: cast RMSNorm fp32 weight to input autocast dtype to hit fused CUDA RMSNorm.
 # - KATAGO_ADDMM_RESIDUAL: fuse inner transformer residual adds into out_proj / ffn_linear2 via torch.addmm.
+FUSED_RMSNORM = env_flag("KATAGO_FUSED_RMSNORM", default=True)
 VARLEN_FA2 = env_flag("KATAGO_VARLEN_FA2", default=False)
 RMSNORM_CAST_WEIGHT = env_flag("KATAGO_RMSNORM_CAST_WEIGHT", default=False)
 ADDMM_RESIDUAL = env_flag("KATAGO_ADDMM_RESIDUAL", default=False)
@@ -59,9 +60,32 @@ AMP_NORMMASK = env_flag("KATAGO_AMP_NORMMASK", default=False)
 FUSED_HEAD_CONV1 = env_flag("KATAGO_FUSED_HEAD_CONV1", default=False)
 
 def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    if (
+        FUSED_RMSNORM
+        and x.is_cuda
+        and norm_mod.weight is not None
+        and len(norm_mod.normalized_shape) == 1
+    ):
+        from .fused_rmsnorm import fused_rmsnorm_fwd
+        eps = norm_mod.eps if norm_mod.eps is not None else torch.finfo(x.dtype).eps
+        return fused_rmsnorm_fwd(x, norm_mod.weight, float(eps))
     if RMSNORM_CAST_WEIGHT and norm_mod.weight is not None and x.dtype != norm_mod.weight.dtype:
         return torch.nn.functional.rms_norm(x, norm_mod.normalized_shape, norm_mod.weight.to(x.dtype), norm_mod.eps)
     return norm_mod(x)
+
+def _add_rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        FUSED_RMSNORM
+        and x.is_cuda
+        and x.dtype == residual.dtype
+        and norm_mod.weight is not None
+        and len(norm_mod.normalized_shape) == 1
+    ):
+        from .fused_rmsnorm import fused_add_rmsnorm_fwd
+        eps = norm_mod.eps if norm_mod.eps is not None else torch.finfo(x.dtype).eps
+        return fused_add_rmsnorm_fwd(x, residual, norm_mod.weight, float(eps))
+    x_sum = x + residual
+    return _rms_norm_amp(norm_mod, x_sum), x_sum
 
 EXTRA_SCORE_DISTR_RADIUS = 60
 
@@ -2166,11 +2190,29 @@ class NestedBottleneckTransformerBlock(torch.nn.Module):
         """
         out = x
         out = self.normactconvp(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=extra_outputs)
-        for block in self.blockstack:
-            if ADDMM_RESIDUAL and extra_outputs is None and isinstance(block, (TransformerAttentionBlock, TransformerFFNBlock)):
-                out = block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=None, block_shared_data=block_shared_data, residual_out=out)
-            else:
-                out = out + block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=extra_outputs, block_shared_data=block_shared_data)
+        if FUSED_RMSNORM and out.dim() == 3 and out.is_cuda and extra_outputs is None and not ADDMM_RESIDUAL:
+            res = None
+            for block in self.blockstack:
+                if res is not None and isinstance(block, (TransformerAttentionBlock, TransformerFFNBlock)):
+                    res, out = block(
+                        out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum,
+                        extra_outputs=None, block_shared_data=block_shared_data, residual_in=res,
+                    )
+                else:
+                    if res is not None:
+                        out = out + res
+                    res = block(
+                        out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum,
+                        extra_outputs=None, block_shared_data=block_shared_data,
+                    )
+            if res is not None:
+                out = out + res
+        else:
+            for block in self.blockstack:
+                if ADDMM_RESIDUAL and extra_outputs is None and isinstance(block, (TransformerAttentionBlock, TransformerFFNBlock)):
+                    out = block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=None, block_shared_data=block_shared_data, residual_out=out)
+                else:
+                    out = out + block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=extra_outputs, block_shared_data=block_shared_data)
         out = self.normactconvq(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=extra_outputs)
         if extra_outputs is not None:
             extra_outputs.report(self.name+".out", out)
@@ -2437,7 +2479,7 @@ class TransformerAttentionBlock(torch.nn.Module):
 
         return bias, extra_kq
 
-    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None, residual_out: Optional[torch.Tensor] = None):
+    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None, residual_out: Optional[torch.Tensor] = None, residual_in: Optional[torch.Tensor] = None):
         """
         Parameters:
         x: NCHW (or NC1S when inline registers are active)
@@ -2458,7 +2500,10 @@ class TransformerAttentionBlock(torch.nn.Module):
             seq_len = height * width
             x_in = x.view(batch_size, channels, -1).permute(0, 2, 1)
 
-        x_norm = _rms_norm_amp(self.norm1, x_in)
+        if residual_in is not None:
+            x_norm, x_in = _add_rms_norm_amp(self.norm1, x_in, residual_in)
+        else:
+            x_norm = _rms_norm_amp(self.norm1, x_in)
 
         use_fused_rope = (
             self.fused_rope_backward
@@ -2755,6 +2800,8 @@ class TransformerAttentionBlock(torch.nn.Module):
             result = attn_output.permute(0, 2, 1).view(batch_size, channels, height, width)
         if extra_outputs is not None:
             extra_outputs.report(self.name+".out", result)
+        if residual_in is not None:
+            return result, x_in
         return result
 
 
@@ -2832,7 +2879,7 @@ class TransformerFFNBlock(torch.nn.Module):
     def add_brenorm_clippage(self, upper_rclippage, lower_rclippage, dclippage):
         pass
 
-    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None, residual_out: Optional[torch.Tensor] = None):
+    def forward(self, x, mask, mask_sum_hw, mask_sum:float, extra_outputs: Optional[ExtraOutputs], block_shared_data: Optional[Dict[str, Any]] = None, residual_out: Optional[torch.Tensor] = None, residual_in: Optional[torch.Tensor] = None):
         """
         Parameters:
         x: NCHW (or NC1S when inline registers are active)
@@ -2853,7 +2900,10 @@ class TransformerFFNBlock(torch.nn.Module):
             seq_len = height * width
         x_in = x if input_was_seq else x.view(batch_size, channels, -1).permute(0, 2, 1)
 
-        xn = _rms_norm_amp(self.norm, x_in)
+        if residual_in is not None:
+            xn, x_in = _add_rms_norm_amp(self.norm, x_in, residual_in)
+        else:
+            xn = _rms_norm_amp(self.norm, x_in)
 
         if self.use_swiglu:
             fused_kernel_dtype = None
@@ -2907,6 +2957,8 @@ class TransformerFFNBlock(torch.nn.Module):
 
         if extra_outputs is not None:
             extra_outputs.report(self.name+".out", result)
+        if residual_in is not None:
+            return result, x_in
         return result
 
 
@@ -3835,6 +3887,8 @@ class Model(torch.nn.Module):
         # off-board rows, whose values never reach on-board outputs). Uses the per-block forward path. Set by
         # trainloop_helpers.configure_model_for_compile (KATAGO_PACKED_TOKENS).
         self.packed_tokens = False
+        self._prepacked_tokens = None
+        self._packed_ones_buf = None
 
         if self.trunk_final_rmsnorm:
             spatial = config.get("trunk_rmsnorm_spatial", False)
@@ -4478,10 +4532,25 @@ class Model(torch.nn.Module):
         packed_index = None
         if self.packed_tokens:
             assert self.transformer_seq_layout
-            packed, packed_index = _pack_board_tokens(mask)
+            prepacked = self._prepacked_tokens
+            self._prepacked_tokens = None
+            if prepacked is not None:
+                packed, packed_index = prepacked
+            else:
+                packed, packed_index = _pack_board_tokens(mask)
             block_shared_data[PACKED_TOKENS] = packed
+            T = packed_index.shape[0]
             out = out.reshape(batch_size * orig_H * orig_W, -1).index_select(0, packed_index).unsqueeze(0)
-            block_mask = torch.ones((1, packed_index.shape[0], 1), dtype=mask.dtype, device=mask.device)
+            if (
+                self._packed_ones_buf is None
+                or self._packed_ones_buf.shape[1] < T
+                or self._packed_ones_buf.dtype != mask.dtype
+                or self._packed_ones_buf.device != mask.device
+            ):
+                self._packed_ones_buf = torch.ones(
+                    (1, max(T, batch_size * orig_H * orig_W), 1), dtype=mask.dtype, device=mask.device
+                )
+            block_mask = self._packed_ones_buf[:, :T, :]
             # The number of tokens changes from batch to batch, so compile the blocks for any length.
             for t in (out, block_mask, packed.pos):
                 torch._dynamo.maybe_mark_dynamic(t, 1)

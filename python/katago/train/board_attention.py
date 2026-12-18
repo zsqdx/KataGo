@@ -306,6 +306,190 @@ def _varlen_bwd_kernel(Q, K, V, DO, LSE, DELTA, CU, DQ32, DK, DV, scale, scale_l
         tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
 
 
+@triton.jit
+def _varlen_fwd_tma_kernel(
+    Q, k_desc, v_desc, O, LSE, CU, scale_log2, T, H,
+    D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WARP_SPEC: tl.constexpr,
+):
+    qb = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    start = tl.load(CU + b)
+    seq_len = tl.load(CU + b + 1) - start
+    if qb * BLOCK_M < seq_len:
+        offs_m = qb * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        row_base = h * T + start
+        base = row_base.to(tl.int64) * D
+        mask_m = offs_m < seq_len
+        q = tl.load(Q + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+        m_i = tl.full((BLOCK_M,), float("-inf"), tl.float32)
+        l_i = tl.zeros((BLOCK_M,), tl.float32)
+        acc = tl.zeros((BLOCK_M, D), tl.float32)
+
+        full_n = seq_len // BLOCK_N
+        for nb in tl.range(0, full_n, warp_specialize=WARP_SPEC):
+            n0 = nb * BLOCK_N
+            k = k_desc.load([row_base + n0, 0])
+            v = v_desc.load([row_base + n0, 0])
+            s = tl.dot(q, tl.trans(k)) * scale_log2
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+
+        n0 = full_n * BLOCK_N
+        if n0 < seq_len:
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < seq_len
+            k = tl.where(mask_n[:, None], k_desc.load([row_base + n0, 0]), 0.0)
+            v = tl.where(mask_n[:, None], v_desc.load([row_base + n0, 0]), 0.0)
+            s = tl.dot(q, tl.trans(k)) * scale_log2
+            s = tl.where(mask_n[None, :], s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            m_sub = tl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = tl.exp2(m_i - m_sub)
+            p = tl.exp2(s - m_sub[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+
+        o = acc / l_i[:, None]
+        tl.store(O + base + offs_m[:, None] * D + offs_d[None, :], o.to(O.dtype.element_ty), mask=mask_m[:, None])
+        tl.store(LSE + row_base.to(tl.int64) + offs_m, m_i + tl.log2(l_i), mask=mask_m)
+
+
+@triton.jit
+def _varlen_bwd_dq_tma_kernel(
+    Q, k_desc, v_desc, O, DO, LSE, DELTA, CU, DQ, scale, scale_log2, T, H,
+    D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WARP_SPEC: tl.constexpr,
+):
+    qb = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    start = tl.load(CU + b)
+    seq_len = tl.load(CU + b + 1) - start
+    if qb * BLOCK_M < seq_len:
+        offs_m = qb * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        row_base = h * T + start
+        row_base64 = row_base.to(tl.int64)
+        base = row_base64 * D
+        mask_m = offs_m < seq_len
+
+        q = tl.load(Q + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+        o = tl.load(O + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        do = tl.load(DO + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+        lse = tl.load(LSE + row_base64 + offs_m, mask=mask_m, other=0.0)
+        delta = tl.sum(o * do.to(tl.float32), axis=1)
+        tl.store(DELTA + row_base64 + offs_m, delta, mask=mask_m)
+
+        dq = tl.zeros((BLOCK_M, D), tl.float32)
+        full_n = seq_len // BLOCK_N
+        for nb in tl.range(0, full_n, warp_specialize=WARP_SPEC):
+            n0 = nb * BLOCK_N
+            k = k_desc.load([row_base + n0, 0])
+            v = v_desc.load([row_base + n0, 0])
+            p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, dq)
+
+        n0 = full_n * BLOCK_N
+        if n0 < seq_len:
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < seq_len
+            k = tl.where(mask_n[:, None], k_desc.load([row_base + n0, 0]), 0.0)
+            v = tl.where(mask_n[:, None], v_desc.load([row_base + n0, 0]), 0.0)
+            p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
+            p = tl.where(mask_m[:, None] & mask_n[None, :], p, 0.0)
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, dq)
+
+        tl.store(DQ + base + offs_m[:, None] * D + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty), mask=mask_m[:, None])
+
+
+@triton.jit
+def _varlen_bwd_dkv_tma_kernel(
+    q_desc, do_desc, K, V, LSE, DELTA, CU, DK, DV, scale, scale_log2, T, H,
+    D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WARP_SPEC: tl.constexpr,
+):
+    nb = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    start = tl.load(CU + b)
+    seq_len = tl.load(CU + b + 1) - start
+    if nb * BLOCK_N < seq_len:
+        offs_n = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, D)
+        row_base = h * T + start
+        row_base64 = row_base.to(tl.int64)
+        base = row_base64 * D
+        mask_n = offs_n < seq_len
+
+        k = tl.load(K + base + offs_n[:, None] * D + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+        v = tl.load(V + base + offs_n[:, None] * D + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+        dk = tl.zeros((BLOCK_N, D), tl.float32)
+        dv = tl.zeros((BLOCK_N, D), tl.float32)
+
+        full_m = seq_len // BLOCK_M
+        for mb in tl.range(0, full_m, warp_specialize=WARP_SPEC):
+            m0 = mb * BLOCK_M
+            q = q_desc.load([row_base + m0, 0])
+            do = do_desc.load([row_base + m0, 0])
+            lse = tl.load(LSE + row_base64 + m0 + tl.arange(0, BLOCK_M))
+            delta = tl.load(DELTA + row_base64 + m0 + tl.arange(0, BLOCK_M))
+            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
+            dv = tl.dot(p_t.to(do.dtype), do, dv)
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :])
+            dk = tl.dot(ds_t.to(q.dtype), q, dk)
+
+        m0 = full_m * BLOCK_M
+        if m0 < seq_len:
+            offs_m = m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < seq_len
+            q = tl.where(mask_m[:, None], q_desc.load([row_base + m0, 0]), 0.0)
+            do = tl.where(mask_m[:, None], do_desc.load([row_base + m0, 0]), 0.0)
+            lse = tl.load(LSE + row_base64 + offs_m, mask=mask_m, other=0.0)
+            delta = tl.load(DELTA + row_base64 + offs_m, mask=mask_m, other=0.0)
+            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
+            p_t = tl.where(mask_n[:, None] & mask_m[None, :], p_t, 0.0)
+            dv = tl.dot(p_t.to(do.dtype), do, dv)
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :])
+            dk = tl.dot(ds_t.to(q.dtype), q, dk)
+
+        tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty), mask=mask_n[:, None])
+        tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
+
+
+_TMA_2PASS_SETTING = perf_config.get_setting("KATAGO_BOARD_ATTN_TMA_2PASS")
+_TMA_AVAILABLE_CACHE: dict[int, bool] = {}
+
+
+def _use_tma_2pass(q: torch.Tensor, max_seqlen: int) -> bool:
+    if _TMA_2PASS_SETTING == "0" or q.dtype not in (torch.float16, torch.bfloat16) or not q.is_cuda:
+        return False
+    _, H, T, D = q.shape
+    if (D * q.element_size()) % 16 != 0 or H * T + max_seqlen >= 2**31:
+        return False
+    idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    ok = _TMA_AVAILABLE_CACHE.get(idx)
+    if ok is None:
+        major, _ = torch.cuda.get_device_capability(idx)
+        try:
+            from triton.tools.tensor_descriptor import TensorDescriptor  # noqa: F401
+            # Enable by default on Hopper/Blackwell (sm >= 90); explicit "1" also enables on sm >= 90.
+            ok = major >= 9
+        except ImportError:
+            ok = False
+        _TMA_AVAILABLE_CACHE[idx] = ok
+    return ok
+
+
 _VARLEN_FWD_CONFIG = perf_config.kernel_config("board_attn_varlen_fwd", dict(BLOCK_M=64, BLOCK_N=128, num_warps=4, num_stages=3))
 _VARLEN_BWD_CONFIG = perf_config.kernel_config("board_attn_varlen_bwd", dict(BLOCK_M=64, BLOCK_N=128, num_warps=4, num_stages=1))
 # fp32 inputs (training without autocast, and fp32 references in tests) use exact fp32 products, with smaller
@@ -330,6 +514,19 @@ def _varlen_fwd_impl(q, k, v, cu_seqlens, max_seqlen, scale, cfg):
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     o = torch.empty_like(q)
     lse = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
+    if T == 0:
+        return o, lse
+    if not ieee and _use_tma_2pass(q, max_seqlen) and k.data_ptr() % 16 == 0 and v.data_ptr() % 16 == 0:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+        block_m, block_n = 128, 64
+        k_desc = TensorDescriptor.from_tensor(k.view(H * T, D), [block_n, D])
+        v_desc = TensorDescriptor.from_tensor(v.view(H * T, D), [block_n, D])
+        grid = (triton.cdiv(max_seqlen, block_m), num_seqs * H)
+        _varlen_fwd_tma_kernel[grid](
+            q, k_desc, v_desc, o, lse, cu_seqlens, scale * LOG2E, T, H,
+            D=D, BLOCK_M=block_m, BLOCK_N=block_n, WARP_SPEC=True, num_warps=4, num_stages=3,
+        )
+        return o, lse
     grid = (triton.cdiv(max_seqlen, cfg["BLOCK_M"]), num_seqs * H)
     _varlen_fwd_kernel[grid](q, k, v, o, lse, cu_seqlens, scale * LOG2E, T, H, D=D, BLOCK_M=cfg["BLOCK_M"],
                              BLOCK_N=cfg["BLOCK_N"], IEEE=ieee, num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
@@ -344,6 +541,38 @@ def _varlen_bwd_impl(do, q, k, v, o, lse, cu_seqlens, max_seqlen, scale, cfg):
     _, H, T, D = q.shape
     num_seqs = cu_seqlens.shape[0] - 1
     q, k, v, o, do = q.contiguous(), k.contiguous(), v.contiguous(), o.contiguous(), do.contiguous()
+    if T == 0:
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    if (
+        not ieee
+        and _use_tma_2pass(q, max_seqlen)
+        and q.data_ptr() % 16 == 0
+        and k.data_ptr() % 16 == 0
+        and v.data_ptr() % 16 == 0
+        and do.data_ptr() % 16 == 0
+    ):
+        from triton.tools.tensor_descriptor import TensorDescriptor
+        delta = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
+        dq = torch.empty_like(q)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        # Pass 1: fused DELTA + zero-atomic dQ (M=128 tcgen05)
+        bm_dq, bn_dq = 128, 64
+        k_desc = TensorDescriptor.from_tensor(k.view(H * T, D), [bn_dq, D])
+        v_desc = TensorDescriptor.from_tensor(v.view(H * T, D), [bn_dq, D])
+        _varlen_bwd_dq_tma_kernel[(triton.cdiv(max_seqlen, bm_dq), num_seqs * H)](
+            q, k_desc, v_desc, o, do, lse, delta, cu_seqlens, dq, scale, scale * LOG2E, T, H,
+            D=D, BLOCK_M=bm_dq, BLOCK_N=bn_dq, WARP_SPEC=True, num_warps=4, num_stages=3,
+        )
+        # Pass 2: transposed dKV (BLOCK_N=128 tcgen05, zero P/dS transposes)
+        bm_dkv, bn_dkv = 64, 128
+        q_desc = TensorDescriptor.from_tensor(q.view(H * T, D), [bm_dkv, D])
+        do_desc = TensorDescriptor.from_tensor(do.view(H * T, D), [bm_dkv, D])
+        _varlen_bwd_dkv_tma_kernel[(triton.cdiv(max_seqlen, bn_dkv), num_seqs * H)](
+            q_desc, do_desc, k, v, lse, delta, cu_seqlens, dk, dv, scale, scale * LOG2E, T, H,
+            D=D, BLOCK_M=bm_dkv, BLOCK_N=bn_dkv, WARP_SPEC=True, num_warps=4, num_stages=3,
+        )
+        return dq, dk, dv
     # Every row of the packed sequence belongs to some board, so the plain kernel computes delta for all of them.
     delta = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
     _attn_bwd_delta_kernel[(triton.cdiv(T, 64), H)](o, do, delta, T, D=D, BLOCK_M=64)

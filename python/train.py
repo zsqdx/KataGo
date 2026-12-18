@@ -1767,6 +1767,15 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 extra_outputs = None
                 # if raw_model.get_has_metadata_encoder():
                 #     extra_outputs = ExtraOutputs([MetadataEncoder.OUTMEAN_KEY,MetadataEncoder.OUTLOGVAR_KEY])
+                if raw_model.packed_tokens and "packedIndex" in batch:
+                    raw_model._prepacked_tokens = (
+                        model_pytorch.PackedTokens(
+                            pos=batch["packedPos"],
+                            cu_seqlens=batch["packedCuSeqlens"],
+                            max_seqlen=pos_len * pos_len,
+                        ),
+                        batch["packedIndex"],
+                    )
 
                 if use_amp:
                     with autocast("cuda", dtype=amp_dtype):

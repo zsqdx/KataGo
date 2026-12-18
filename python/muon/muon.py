@@ -470,6 +470,8 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         super().__init__(param_groups, dict())
         self.use_fused_aux_adam = _env_flag("KATAGO_MUON_FUSED_AUX_ADAM", default=True)
         self._fused_adam_step_cache = {}
+        self._use_ns_cudagraph = _env_flag("KATAGO_MUON_NS_CUDAGRAPH", default=True)
+        self._ns_cudagraphs = {}
 
     def load_state_dict(self, state_dict):
         """Load optimizer state, but drop it with a warning if the saved per-parameter tensors do
@@ -505,6 +507,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                     return
         super().load_state_dict(state_dict)
         self._fused_adam_step_cache.clear()
+        self._ns_cudagraphs.clear()
 
     def set_weight_decay_floor_norms(self, floor_norms):
         """Set per-parameter weight decay floors, a dict from parameter to floor norm (see
@@ -646,8 +649,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         """
         if self.use_stacked_weight_decay and group["weight_decay"] != 0.0 and len(self.weight_decay_floor_norms) > 0:
             # Same elementwise arithmetic, batched over runs of adjacent same-shaped floored params
-            # (groups are sorted by size, so same-shaped params are adjacent). Without any floors no run
-            # is stackable, and splitting the chunks into runs would only add kernel launches.
+            # (groups are sorted by size, so same-shaped params are adjacent).
             run_begin = 0
             while run_begin < len(params):
                 first = params[run_begin]
@@ -675,13 +677,30 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                     self._apply_updates_with_weight_decay(run_params, scaled, group["lr"], group["weight_decay"])
                 run_begin = run_end
             return
-        for start in range(0, len(params), chunk_size):
-            chunk_params = params[start:start + chunk_size]
-            scaled = []
-            for p, update in zip(chunk_params, updates[start:start + chunk_size]):
-                matrix_shape = (len(p), p.numel() // len(p)) if p.ndim == 4 else tuple(p.shape)
-                scaled.append(update.to(p.dtype) * self._update_scale(matrix_shape))
-            self._apply_updates_with_weight_decay(chunk_params, scaled, group["lr"], group["weight_decay"])
+        run_begin = 0
+        while run_begin < len(params):
+            first = params[run_begin]
+            run_end = run_begin + 1
+            while run_end < len(params) and run_end - run_begin < chunk_size and params[run_end].shape == first.shape:
+                run_end += 1
+            run_params = params[run_begin:run_end]
+            run_updates = updates[run_begin:run_end]
+            if (
+                len(run_params) > 1
+                and first.ndim >= 2
+                and all(p.dtype == first.dtype for p in run_params)
+                and all(u.shape == first.shape and u.dtype == run_updates[0].dtype for u in run_updates)
+            ):
+                matrix_shape = (len(first), first.numel() // len(first)) if first.ndim == 4 else tuple(first.shape)
+                scaled_stack = torch.stack([u.view(matrix_shape) for u in run_updates], dim=0).to(first.dtype) * self._update_scale(matrix_shape)
+                scaled = [u.view(p.shape) for p, u in zip(run_params, scaled_stack.unbind(dim=0))]
+            else:
+                scaled = []
+                for p, update in zip(run_params, run_updates):
+                    matrix_shape = (len(p), p.numel() // len(p)) if p.ndim == 4 else tuple(p.shape)
+                    scaled.append(update.to(p.dtype) * self._update_scale(matrix_shape))
+            self._apply_updates_with_weight_decay(run_params, scaled, group["lr"], group["weight_decay"])
+            run_begin = run_end
 
     def _step_muon_params_batched(self, group, param_indices, deferred_updates=None):
         """Same equations as the scalar path, but Newton-Schulz iterations for
@@ -733,26 +752,57 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         for entries in entries_by_shape.values():
             for chunk_begin in range(0, len(entries), self.muon_ns_batch_size):
                 chunk = entries[chunk_begin:chunk_begin + self.muon_ns_batch_size]
-                stacked = torch.stack([entry[1] for entry in chunk], dim=0)
-                if self.use_aurora:
-                    orthogonalized = _aurora_polar_compiled(
-                        stacked, ns_steps=self.ns_steps, pp_iterations=self.aurora_pp_iterations,
-                        pp_beta=self.aurora_pp_beta, eps=self.aurora_eps, use_polar_express=self.use_polar_express,
-                    )
-                elif self.use_polar_express:
-                    orthogonalized = zeropower_via_polar_express_compiled(stacked, steps=self.ns_steps)
+                def _run_ns(inp):
+                    if self.use_aurora:
+                        return _aurora_polar_compiled(
+                            inp, ns_steps=self.ns_steps, pp_iterations=self.aurora_pp_iterations,
+                            pp_beta=self.aurora_pp_beta, eps=self.aurora_eps, use_polar_express=self.use_polar_express,
+                        )
+                    elif self.use_polar_express:
+                        return zeropower_via_polar_express_compiled(inp, steps=self.ns_steps)
+                    else:
+                        return zeropower_via_newtonschulz5_compiled(inp, steps=self.ns_steps)
+
+                first_norm = chunk[0][1]
+                gkey = (
+                    first_norm.device, first_norm.dtype, len(chunk), first_norm.shape[0], first_norm.shape[1],
+                    self.use_aurora, self.use_polar_express, self.ns_steps,
+                )
+                if self._use_ns_cudagraph and first_norm.is_cuda:
+                    cg = self._ns_cudagraphs.get(gkey)
+                    if cg is None:
+                        static_in = torch.stack([entry[1] for entry in chunk], dim=0)
+                        side = torch.cuda.Stream(device=static_in.device)
+                        side.wait_stream(torch.cuda.current_stream(static_in.device))
+                        with torch.cuda.stream(side):
+                            for _ in range(2):
+                                _ = _run_ns(static_in)
+                        torch.cuda.current_stream(static_in.device).wait_stream(side)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            static_out = _run_ns(static_in)
+                        graph.replay()
+                        self._ns_cudagraphs[gkey] = (graph, static_in, static_out)
+                        orthogonalized = static_out
+                    else:
+                        graph, static_in, static_out = cg
+                        torch.stack([entry[1] for entry in chunk], dim=0, out=static_in)
+                        graph.replay()
+                        orthogonalized = static_out
                 else:
-                    orthogonalized = zeropower_via_newtonschulz5_compiled(stacked, steps=self.ns_steps)
+                    stacked = torch.stack([entry[1] for entry in chunk], dim=0)
+                    orthogonalized = _run_ns(stacked)
 
                 if not self.use_normuon and group["adjust_lr_fn"] == "match_rms_adamw":
                     if deferred_updates is not None:
-                        for (p, _, was_transposed, state), update in zip(chunk, orthogonalized.unbind(dim=0)):
-                            if was_transposed:
-                                update = update.mT
-                            # Always copy: the update must outlive later invocations of the compiled
-                            # orthogonalization, whose output buffer can be reused. Under a compile mode
-                            # that uses CUDA graphs (max-autotune) it lives in a CUDA-graph private pool.
-                            deferred_updates[p] = update.reshape(p.shape).clone(memory_format=torch.contiguous_format)
+                        # Batch-clone once per orientation instead of 20 per-param .clone() calls.
+                        any_plain = any(not e[2] for e in chunk)
+                        any_trans = any(e[2] for e in chunk)
+                        orth_plain = orthogonalized.clone(memory_format=torch.contiguous_format) if any_plain else None
+                        orth_trans = orthogonalized.mT.contiguous() if any_trans else None
+                        for idx_in_chunk, (p, _, was_transposed, state) in enumerate(chunk):
+                            upd = orth_trans[idx_in_chunk] if was_transposed else orth_plain[idx_in_chunk]
+                            deferred_updates[p] = upd.reshape(p.shape)
                         continue
                     # The adjust-lr scale depends only on the (shared) matrix
                     # shape, so scale the whole stacked chunk in one launch,
@@ -862,15 +912,23 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         adam_lr = group["lr"]
         wd = group["weight_decay"]
         for step, entries in entries_by_step.items():
-            params, grads, exp_avgs, exp_avg_sqs = map(list, zip(*entries))
+            has_floors = wd != 0.0 and len(self.weight_decay_floor_norms) > 0
+            if has_floors:
+                plain_entries = [e for e in entries if e[0].dim() < 2 or e[0] not in self.weight_decay_floor_norms]
+                floored_entries = [e for e in entries if e[0].dim() >= 2 and e[0] in self.weight_decay_floor_norms]
+            else:
+                plain_entries = entries
+                floored_entries = []
+
             if (
                 self.use_fused_aux_adam
-                and wd == 0.0
-                and params[0].is_cuda
-                and hasattr(torch, "_fused_adam_")
-                and all(p.is_cuda and p.dtype == torch.float32 and g.dtype == torch.float32 for p, g in zip(params, grads))
+                and len(plain_entries) > 0
+                and plain_entries[0][0].is_cuda
+                and hasattr(torch, "_fused_adamw_")
+                and all(p.is_cuda and p.dtype == torch.float32 and g.dtype == torch.float32 for p, g, _, _ in plain_entries)
             ):
-                dev = params[0].device
+                p_params, p_grads, p_avgs, p_avg_sqs = map(list, zip(*plain_entries))
+                dev = p_params[0].device
                 cached = self._fused_adam_step_cache.get(dev)
                 if cached is not None and cached[0] == step:
                     step_t = cached[1]
@@ -881,23 +939,26 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                 else:
                     step_t = torch.tensor(float(step), dtype=torch.float32, device=dev)
                     self._fused_adam_step_cache[dev] = (step, step_t)
-                state_steps = [step_t] * len(params)
-                torch._fused_adam_(
-                    params,
-                    grads,
-                    exp_avgs,
-                    exp_avg_sqs,
+                torch._fused_adamw_(
+                    p_params,
+                    p_grads,
+                    p_avgs,
+                    p_avg_sqs,
                     [],
-                    state_steps,
+                    [step_t] * len(p_params),
                     amsgrad=False,
                     lr=float(adam_lr),
                     beta1=float(beta1),
                     beta2=float(beta2),
-                    weight_decay=0.0,
+                    weight_decay=float(wd),
                     eps=float(group["eps"]),
                     maximize=False,
                 )
-                continue
+                entries = floored_entries
+                if len(entries) == 0:
+                    continue
+
+            params, grads, exp_avgs, exp_avg_sqs = map(list, zip(*entries))
             torch._foreach_lerp_(exp_avgs, grads, 1 - beta1)
             grads_sq = torch._foreach_mul(grads, grads)
             torch._foreach_lerp_(exp_avg_sqs, grads_sq, 1 - beta2)
@@ -1143,21 +1204,23 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
         entry) for every Muon parameter by all-gathering the owned updates."""
         if self._muon_update_layouts is None:
             self._muon_update_layouts = self._build_muon_distributed_layouts(buffer_dtype=torch.bfloat16)
+        all_single_bucket = all(len(layout.buckets) == 1 for layout in self._muon_update_layouts)
         for layout in self._muon_update_layouts:
             for param in layout.params:
                 if param in owned_params:
                     # Sending an absent update would broadcast uninitialized memory to every rank.
                     assert param in updates, "owned Muon parameter has no deferred update to gather"
                     assert updates[param].dtype == torch.bfloat16 and updates[param].shape == param.shape
-                elif param not in updates:
+                elif not all_single_bucket and param not in updates:
                     updates[param] = torch.empty(param.shape, dtype=torch.bfloat16, device=param.device)
         self._all_gather_over_layouts(
             self._muon_update_layouts,
             lambda param: updates[param],
             overlapped_fn=overlapped_fn,
+            updates_out_dict=updates if all_single_bucket else None,
         )
 
-    def _all_gather_over_layouts(self, layouts, tensor_of_param, overlapped_fn=None):
+    def _all_gather_over_layouts(self, layouts, tensor_of_param, overlapped_fn=None, updates_out_dict=None):
         """Bucketed all-gather: each rank sends its owned slices of tensor_of_param(param) and
         writes the other ranks' slices into its copies of their parameters' tensors."""
         rank = dist.get_rank()
@@ -1194,22 +1257,35 @@ class MuonWithAuxAdam(_MuonWithAuxAdamBase):
                     dist.all_gather_into_tensor(gathered, send)
                 gathered_by_owner = gathered.view(world_size, collective_numel)
 
-                destination_parts = []
-                source_parts = []
-                for owner in range(world_size):
-                    if owner == rank:
-                        continue
-                    for segment in bucket.segments_by_owner[owner]:
-                        destination_parts.append(
-                            tensor_of_param(layout.params[segment.param_index]).view(-1)[
-                                segment.param_offset:segment.param_offset + segment.numel
-                            ]
-                        )
-                        source_parts.append(
-                            gathered_by_owner[owner, segment.packed_offset:segment.packed_offset + segment.numel]
-                        )
-                if len(destination_parts) > 0:
-                    torch._foreach_copy_(destination_parts, source_parts)
+                if updates_out_dict is not None:
+                    # Single-bucket zero-copy fast path: every non-owned param is a single contiguous
+                    # slice inside gathered_buffer, avoiding 140 empty allocs + 17.2 MiB foreach_copy_.
+                    for owner in range(world_size):
+                        if owner == rank:
+                            continue
+                        for segment in bucket.segments_by_owner[owner]:
+                            param = layout.params[segment.param_index]
+                            assert segment.param_offset == 0 and segment.numel == param.numel()
+                            updates_out_dict[param] = gathered_by_owner[
+                                owner, segment.packed_offset:segment.packed_offset + segment.numel
+                            ].view(param.shape)
+                else:
+                    destination_parts = []
+                    source_parts = []
+                    for owner in range(world_size):
+                        if owner == rank:
+                            continue
+                        for segment in bucket.segments_by_owner[owner]:
+                            destination_parts.append(
+                                tensor_of_param(layout.params[segment.param_index]).view(-1)[
+                                    segment.param_offset:segment.param_offset + segment.numel
+                                ]
+                            )
+                            source_parts.append(
+                                gathered_by_owner[owner, segment.packed_offset:segment.packed_offset + segment.numel]
+                            )
+                    if len(destination_parts) > 0:
+                        torch._foreach_copy_(destination_parts, source_parts)
         if overlapped_fn is not None and not ran_overlapped:
             overlapped_fn()
 

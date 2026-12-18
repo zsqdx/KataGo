@@ -112,6 +112,24 @@ def read_npz_training_data(
         buf.copy_(src)
         return buf.to(device, non_blocking=True)
 
+    def transfer_varlen(slot_dict, key: str, np_arr, max_len: int):
+        src = torch.from_numpy(np_arr)
+        if not use_async_stream:
+            return src.to(device)
+        buf = slot_dict.get(key)
+        if buf is None or buf.numel() < max_len or buf.dtype != src.dtype:
+            buf = torch.empty(max_len, dtype=src.dtype, pin_memory=True)
+            slot_dict[key] = buf
+        view = buf[:src.numel()]
+        view.copy_(src)
+        return view.to(device, non_blocking=True)
+
+    precompute_packed_tokens = (
+        torch.device(device).type == "cuda"
+        and os.environ.get("KATAGO_PACKED_TOKENS", "1") != "0"
+    )
+    seq_len_full = pos_len * pos_len
+
     num_bin_features = modelconfigs.get_num_bin_input_features(model_config)
     num_global_features = modelconfigs.get_num_global_input_features(model_config)
     with (torch.cuda.stream(prefetch_stream) if use_async_stream else contextlib.nullcontext()):
@@ -152,27 +170,36 @@ def read_npz_training_data(
             needed_keys.add("qValueTargetsNCMove")
 
         fast_npz = _fast_load_npz_selected(npz_file, needed_keys)
+        if fast_npz is None and _isal_zlib is None and os.environ.get("KATAGO_FAST_ISAL_NPZ", "1") != "0":
+            logging.warning("KATAGO_FAST_ISAL_NPZ is enabled but python-isal is not installed; falling back to slow stdlib np.load")
         with (contextlib.nullcontext(fast_npz) if fast_npz is not None else np.load(npz_file)) as npz:
+            raw_batch_size = batch_size // 2 if afterstate_s0_config is not None else batch_size
             num_samples = npz["globalInputNC"].shape[0]
-            num_whole_steps = num_samples // (batch_size * world_size)
-            used = num_whole_steps * world_size * batch_size
+            num_whole_steps = num_samples // (raw_batch_size * world_size)
+            used = num_whole_steps * world_size * raw_batch_size
 
             def select_rank_rows(arr):
                 arr = arr[:used]
                 rest = arr.shape[1:]
-                arr = arr.reshape(num_whole_steps, world_size, batch_size, *rest)
+                arr = arr.reshape(num_whole_steps, world_size, raw_batch_size, *rest)
                 arr = arr[:, rank]
-                out = np.ascontiguousarray(arr.reshape(num_whole_steps * batch_size, *rest))
+                out = np.ascontiguousarray(arr.reshape(num_whole_steps * raw_batch_size, *rest))
                 if not out.flags.writeable:
                     out = out.copy()
                 return out
 
             binaryInputNCHWPacked = select_rank_rows(npz["binaryInputNCHWPacked"])
             globalInputNC = select_rank_rows(npz["globalInputNC"])
-            policyTargetsNCMove = select_rank_rows(npz["policyTargetsNCMove"]).astype(np.float32)
-            globalTargetsNC = pad_global_targets_nc(select_rank_rows(npz["globalTargetsNC"]))
-            scoreDistrN = select_rank_rows(npz["scoreDistrN"]).astype(np.float32)
-            valueTargetsNCHW = select_rank_rows(npz["valueTargetsNCHW"]).astype(np.float32)
+            if use_gpu_unpackbits:
+                policyTargetsNCMove = select_rank_rows(npz["policyTargetsNCMove"])
+                globalTargetsNC = pad_global_targets_nc(select_rank_rows(npz["globalTargetsNC"]))
+                scoreDistrN = select_rank_rows(npz["scoreDistrN"])
+                valueTargetsNCHW = select_rank_rows(npz["valueTargetsNCHW"])
+            else:
+                policyTargetsNCMove = select_rank_rows(npz["policyTargetsNCMove"]).astype(np.float32)
+                globalTargetsNC = pad_global_targets_nc(select_rank_rows(npz["globalTargetsNC"]))
+                scoreDistrN = select_rank_rows(npz["scoreDistrN"]).astype(np.float32)
+                valueTargetsNCHW = select_rank_rows(npz["valueTargetsNCHW"]).astype(np.float32)
             if include_meta:
                 metadataInputNC = select_rank_rows(npz["metadataInputNC"]).astype(np.float32)
             else:
@@ -271,6 +298,18 @@ def read_npz_training_data(
                     start = n * batch_size
                     end = start + batch_size
 
+                    symm = int(rand.integers(0, 8)) if randomize_symmetries else 0
+                    packed_index_np = None
+                    cu_seqlens_np = None
+                    if precompute_packed_tokens:
+                        if use_gpu_unpackbits:
+                            mask_nhw = np.unpackbits(
+                                binaryInputNCHW[start:end, 0, :], axis=1
+                            )[:, :seq_len_full].reshape(batch_size, pos_len, pos_len)
+                        else:
+                            mask_nhw = binaryInputNCHW[start:end, 0] > 0.5
+                        packed_index_np, cu_seqlens_np = _compute_packed_layout_np(mask_nhw, symm)
+
                     slot_dict = None
                     if use_async_stream:
                         slot = slot_idx % num_pin_slots
@@ -290,6 +329,11 @@ def read_npz_training_data(
                             batch_metadataInputNC = transfer(slot_dict, "meta", metadataInputNC[start:end])
                         if include_qvalues:
                             batch_qValueTargetsNCMove = transfer(slot_dict, "qval", qValueTargetsNCMove[start:end])
+                        if precompute_packed_tokens:
+                            batch_packedIndex = transfer_varlen(
+                                slot_dict, "pidx", packed_index_np, batch_size * seq_len_full
+                            )
+                            batch_packedCuSeqlens = transfer(slot_dict, "pcu", cu_seqlens_np)
                         if use_async_stream:
                             slot_h2d_events[slot] = prefetch_stream.record_event()
                             slot_idx += 1
@@ -308,16 +352,21 @@ def read_npz_training_data(
                         )
 
                         if randomize_symmetries:
-                            symm = int(rand.integers(0,8))
                             batch_binaryInputNCHW = apply_symmetry(batch_binaryInputNCHW, symm)
                             batch_policyTargetsNCMove = apply_symmetry_policy(batch_policyTargetsNCMove, symm, pos_len)
                             batch_valueTargetsNCHW = apply_symmetry(batch_valueTargetsNCHW, symm)
                             if include_qvalues:
                                 batch_qValueTargetsNCMove = apply_symmetry_policy(batch_qValueTargetsNCMove, symm, pos_len)
 
+                        if precompute_packed_tokens:
+                            batch_packedPos = torch.stack(
+                                [batch_packedIndex % seq_len_full, batch_packedIndex // seq_len_full]
+                            ).to(torch.int32)
+
                         batch_binaryInputNCHW = batch_binaryInputNCHW.contiguous()
-                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.contiguous()
-                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.contiguous()
+                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.to(torch.float32, memory_format=torch.contiguous_format)
+                        batch_scoreDistrN = batch_scoreDistrN.to(torch.float32, memory_format=torch.contiguous_format)
+                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.to(torch.float32, memory_format=torch.contiguous_format)
                         if include_qvalues:
                             batch_qValueTargetsNCMove = batch_qValueTargetsNCMove.contiguous()
                         ready_ev = prefetch_stream.record_event() if use_async_stream else None
@@ -330,6 +379,10 @@ def read_npz_training_data(
                         scoreDistrN = batch_scoreDistrN,
                         valueTargetsNCHW = batch_valueTargetsNCHW,
                     )
+                    if precompute_packed_tokens:
+                        batch["packedIndex"] = batch_packedIndex
+                        batch["packedPos"] = batch_packedPos
+                        batch["packedCuSeqlens"] = batch_packedCuSeqlens
                     if include_meta:
                         batch["metadataInputNC"] = batch_metadataInputNC
                     if include_qvalues:
@@ -343,6 +396,39 @@ def read_npz_training_data(
             for ev in slot_h2d_events:
                 if ev is not None:
                     ev.synchronize()
+
+
+def _apply_symmetry_np(arr: np.ndarray, symm: int) -> np.ndarray:
+    """NumPy equivalent of apply_symmetry for (..., W, W) arrays."""
+    if symm == 0:
+        return arr
+    if symm == 1:
+        return np.flip(arr.swapaxes(-2, -1), axis=-2)
+    if symm == 2:
+        return np.flip(arr, axis=(-1, -2))
+    if symm == 3:
+        return np.flip(arr.swapaxes(-2, -1), axis=-1)
+    if symm == 4:
+        return arr.swapaxes(-2, -1)
+    if symm == 5:
+        return np.flip(arr, axis=-1)
+    if symm == 6:
+        return np.flip(arr.swapaxes(-2, -1), axis=(-1, -2))
+    if symm == 7:
+        return np.flip(arr, axis=-2)
+    raise ValueError(f"Invalid symm: {symm}")
+
+
+def _compute_packed_layout_np(mask_nhw: np.ndarray, symm: int) -> tuple[np.ndarray, np.ndarray]:
+    """Compute on-board token indices and cu_seqlens on CPU without GPU nonzero() sync."""
+    B, H, W = mask_nhw.shape
+    S = H * W
+    m = np.ascontiguousarray(_apply_symmetry_np(mask_nhw, symm)).reshape(B, S)
+    packed_index = np.flatnonzero(m.reshape(-1)).astype(np.int64)
+    cu_seqlens = np.empty(B + 1, dtype=np.int32)
+    cu_seqlens[0] = 0
+    np.cumsum(m.sum(axis=1, dtype=np.int32), out=cu_seqlens[1:])
+    return packed_index, cu_seqlens
 
 
 def apply_symmetry_policy(tensor, symm, pos_len):
