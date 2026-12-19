@@ -2043,6 +2043,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
                     # Weight-certified attention logit upper bound (and post-QK-norm scale max)
                     from katago.train.model_pytorch import TransformerAttentionBlock, compute_attn_logit_dataless_bounds
+                    from katago.train.z2_equivariant import Z2TransformerAttentionBlock
                     attn_wbounds = compute_attn_logit_dataless_bounds(raw_model)
                     if len(attn_wbounds) > 0:
                         logit_monitor_keys = ["alogitwbound_max_batch"]
@@ -2050,7 +2051,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                         qkn_scales = [
                             max(m.q_norm.weight.abs().max().item(), m.k_norm.weight.abs().max().item())
                             for m in raw_model.modules()
-                            if isinstance(m, TransformerAttentionBlock) and m.use_qk_norm
+                            if isinstance(m, (TransformerAttentionBlock, Z2TransformerAttentionBlock)) and m.use_qk_norm
                         ]
                         if len(qkn_scales) > 0:
                             metrics["qkn_scale_max_batch"] = max(qkn_scales)

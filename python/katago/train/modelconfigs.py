@@ -1908,6 +1908,16 @@ base_config_of_name = {
     "b22c192h6tfrs": b22c192h6tfrs,
     "b10c384h6nbttflrs": b10c384h6nbttflrs,
     "b10c384h6nbttflrsqkn": {**b10c384h6nbttflrs, "attention_qk_norm": True},
+    "b10c512z2h4nbttflrsqkn": {
+        **b10c384h6nbttflrs,
+        "color_equivariant_z2": True,
+        "attention_qk_norm": True,
+        "trunk_num_channels": 256,
+        "mid_num_channels": 128,
+        "transformer_ffn_channels": 384,
+        "transformer_heads": 4,
+        "transformer_kv_heads": 4,
+    },
 
     # b28c512nbt-comparable transformers
     "b21c384h12tfrs": b21c384h12tfrs,

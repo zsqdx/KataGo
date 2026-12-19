@@ -3508,10 +3508,12 @@ def compute_attn_logit_dataless_bounds(model) -> Dict[str, float]:
     65504/sqrt(q head dim). That limit is the lower of the two. This bound guarantees both limits
     from the weights alone.
     """
+    from .z2_equivariant import Z2TransformerAttentionBlock
+
     bounds = {}
     with torch.no_grad():
         for _, block in model.named_modules():
-            if isinstance(block, TransformerAttentionBlock):
+            if isinstance(block, (TransformerAttentionBlock, Z2TransformerAttentionBlock)):
                 scale = 1.0 / math.sqrt(block.q_head_dim)
                 if block.use_qk_norm:
                     w_q = block.q_norm.weight.double()
@@ -3521,10 +3523,18 @@ def compute_attn_logit_dataless_bounds(model) -> Dict[str, float]:
                     continue
                 gamma = block.norm1.weight.abs().max().item()
                 d = block.q_head_dim
-                wq = block.q_proj.weight
-                wk = block.k_proj.weight
-                sq = [torch.linalg.svdvals(wq[h * d:(h + 1) * d, :].float())[0].item() for h in range(block.num_heads)]
-                sk = [torch.linalg.svdvals(wk[h * d:(h + 1) * d, :].float())[0].item() for h in range(block.num_kv_heads)]
+                if isinstance(block, Z2TransformerAttentionBlock):
+                    sq = [max(torch.linalg.svdvals(block.q_proj_e.weight[h * d:(h + 1) * d, :].float())[0].item(),
+                              torch.linalg.svdvals(block.q_proj_o.weight[h * d:(h + 1) * d, :].float())[0].item())
+                          for h in range(block.num_heads)]
+                    sk = [max(torch.linalg.svdvals(block.k_proj_e.weight[h * d:(h + 1) * d, :].float())[0].item(),
+                              torch.linalg.svdvals(block.k_proj_o.weight[h * d:(h + 1) * d, :].float())[0].item())
+                          for h in range(block.num_kv_heads)]
+                else:
+                    wq = block.q_proj.weight
+                    wk = block.k_proj.weight
+                    sq = [torch.linalg.svdvals(wq[h * d:(h + 1) * d, :].float())[0].item() for h in range(block.num_heads)]
+                    sk = [torch.linalg.svdvals(wk[h * d:(h + 1) * d, :].float())[0].item() for h in range(block.num_kv_heads)]
                 best = max(sq[h] * sk[h // block.n_rep] for h in range(block.num_heads))
                 bounds[block.name] = scale * best * block.c_main * gamma * gamma
     return bounds
@@ -3578,14 +3588,23 @@ class Model(torch.nn.Module):
             self.intermediate_head_blocks = 0
 
         self.activation = "relu" if "activation" not in config else config["activation"]
+        self.color_equivariant_z2 = bool(config.get("color_equivariant_z2", False))
+        self.head_c_trunk = 2 * self.c_trunk if self.color_equivariant_z2 else self.c_trunk
+        if self.color_equivariant_z2:
+            from .z2_equivariant import make_z2_input_buffers
+            assert not self.has_intermediate_head, "color_equivariant_z2 does not support intermediate heads"
+            z2_bin_perm, z2_glob_mult = make_z2_input_buffers()
+            self.register_buffer("_z2_bin_perm", z2_bin_perm, persistent=False)
+            self.register_buffer("_z2_glob_mult", z2_glob_mult, persistent=False)
 
         if config["initial_conv_1x1"]:
             self.conv_spatial = torch.nn.Conv2d(22, self.c_trunk, kernel_size=1, padding="same", bias=False)
         else:
             self.conv_spatial = torch.nn.Conv2d(22, self.c_trunk, kernel_size=3, padding="same", bias=False)
-        self.linear_global = torch.nn.Linear(19, self.c_trunk, bias=False)
+        self.linear_global = torch.nn.Linear(20 if self.color_equivariant_z2 else 19, self.c_trunk, bias=False)
 
         if "metadata_encoder" in config and config["metadata_encoder"] is not None:
+            assert not self.color_equivariant_z2, "color_equivariant_z2 does not support metadata_encoder"
             self.metadata_encoder = MetadataEncoder(config)
         else:
             self.metadata_encoder = None
@@ -3779,29 +3798,57 @@ class Model(torch.nn.Module):
                     use_rope=True,
                 ))
             elif block_kind == "bottlenest2transformerropesg":
-                self.blocks.append(NestedBottleneckTransformerBlock(
-                    name=block_name,
-                    internal_length=2,
-                    c_main=self.c_trunk,
-                    c_mid=self.c_mid,
-                    config=self.config,
-                    activation=self.activation,
-                    pos_len=pos_len,
-                    use_swiglu=True,
-                    use_rope=True,
-                ))
+                if self.color_equivariant_z2:
+                    from .z2_equivariant import Z2NestedBottleneckTransformerBlock
+                    self.blocks.append(Z2NestedBottleneckTransformerBlock(
+                        name=block_name,
+                        internal_length=2,
+                        c_main=self.c_trunk,
+                        c_mid=self.c_mid,
+                        config=self.config,
+                        activation=self.activation,
+                        pos_len=pos_len,
+                        use_swiglu=True,
+                        use_rope=True,
+                    ))
+                else:
+                    self.blocks.append(NestedBottleneckTransformerBlock(
+                        name=block_name,
+                        internal_length=2,
+                        c_main=self.c_trunk,
+                        c_mid=self.c_mid,
+                        config=self.config,
+                        activation=self.activation,
+                        pos_len=pos_len,
+                        use_swiglu=True,
+                        use_rope=True,
+                    ))
             elif block_kind == "bottlenest3transformerropesg":
-                self.blocks.append(NestedBottleneckTransformerBlock(
-                    name=block_name,
-                    internal_length=3,
-                    c_main=self.c_trunk,
-                    c_mid=self.c_mid,
-                    config=self.config,
-                    activation=self.activation,
-                    pos_len=pos_len,
-                    use_swiglu=True,
-                    use_rope=True,
-                ))
+                if self.color_equivariant_z2:
+                    from .z2_equivariant import Z2NestedBottleneckTransformerBlock
+                    self.blocks.append(Z2NestedBottleneckTransformerBlock(
+                        name=block_name,
+                        internal_length=3,
+                        c_main=self.c_trunk,
+                        c_mid=self.c_mid,
+                        config=self.config,
+                        activation=self.activation,
+                        pos_len=pos_len,
+                        use_swiglu=True,
+                        use_rope=True,
+                    ))
+                else:
+                    self.blocks.append(NestedBottleneckTransformerBlock(
+                        name=block_name,
+                        internal_length=3,
+                        c_main=self.c_trunk,
+                        c_mid=self.c_mid,
+                        config=self.config,
+                        activation=self.activation,
+                        pos_len=pos_len,
+                        use_swiglu=True,
+                        use_rope=True,
+                    ))
             elif block_kind == "bottlenest2transformergabsg":
                 self.blocks.append(NestedBottleneckTransformerBlock(
                     name=block_name,
@@ -3955,8 +4002,9 @@ class Model(torch.nn.Module):
             and not config.get("transformer_ffn_depthwise_conv", False)
         )
         if self.transformer_skip_redundant_masks:
+            from .z2_equivariant import Z2NestedBottleneckTransformerBlock
             for block in self.blocks:
-                if isinstance(block, NestedBottleneckTransformerBlock):
+                if isinstance(block, (NestedBottleneckTransformerBlock, Z2NestedBottleneckTransformerBlock)):
                     block.normactconvp.norm.skip_mask = True
                     block.normactconvq.norm.skip_mask = True
         # Flex-attention with a block mask built once per forward, instead of the
@@ -4014,14 +4062,14 @@ class Model(torch.nn.Module):
         self.act_trunkfinal = act(self.activation)
 
         self.policy_head = PolicyHead(
-            self.c_trunk,
+            self.head_c_trunk,
             self.c_p1,
             self.c_g1,
             self.config,
             self.activation,
         )
         self.value_head = ValueHead(
-            self.c_trunk,
+            self.head_c_trunk,
             self.c_v1,
             self.c_v2,
             self.c_sv2,
@@ -4254,6 +4302,15 @@ class Model(torch.nn.Module):
                 "per-block compiled trunk does not support metadata inputs or extra outputs"
             return self._forward_per_block_units(input_spatial, input_global)
 
+        if self.color_equivariant_z2:
+            from .z2_equivariant import build_z2_twin_inputs
+            input_spatial, input_global_emb, input_global_head = build_z2_twin_inputs(
+                input_spatial, input_global, self._z2_bin_perm, self._z2_glob_mult
+            )
+        else:
+            input_global_emb = input_global
+            input_global_head = input_global
+
         mask = input_spatial[:, 0:1, :, :].contiguous()
         mask_sum_hw = torch.sum(mask,dim=(2,3),keepdim=True)
         mask_sum = torch.sum(mask)
@@ -4264,7 +4321,7 @@ class Model(torch.nn.Module):
         _, _, orig_H, orig_W = mask.shape
 
         x_spatial = self.conv_spatial(input_spatial)
-        x_global = self.linear_global(input_global).unsqueeze(-1).unsqueeze(-1)
+        x_global = self.linear_global(input_global_emb).unsqueeze(-1).unsqueeze(-1)
 
         out = x_spatial + x_global
 
@@ -4515,32 +4572,52 @@ class Model(torch.nn.Module):
             mask_fp32 = orig_mask.float()
             mask_sum_hw_fp32 = orig_mask_sum_hw.float()
             mask_sum_fp32 = orig_mask_sum.float() if isinstance(orig_mask_sum, torch.Tensor) else orig_mask_sum
-            input_global_fp32 = input_global.float()
+            input_global_fp32 = input_global_head.float()
 
-            out_policy = self.policy_head(
-                out,
-                mask=mask_fp32,
-                mask_sum_hw=mask_sum_hw_fp32,
-                mask_sum=mask_sum_fp32,
-                extra_outputs=extra_outputs
-            )
-            (
-                out_value,
-                out_miscvalue,
-                out_moremiscvalue,
-                out_ownership,
-                out_scoring,
-                out_futurepos,
-                out_seki,
-                out_scorebelief_logprobs,
-            ) = self.value_head(
-                out,
-                mask=mask_fp32,
-                mask_sum_hw=mask_sum_hw_fp32,
-                mask_sum=mask_sum_fp32,
-                input_global=input_global_fp32,
-                extra_outputs=extra_outputs
-            )
+            if self.color_equivariant_z2:
+                (
+                    out_policy,
+                    out_value,
+                    out_miscvalue,
+                    out_moremiscvalue,
+                    out_ownership,
+                    out_scoring,
+                    out_futurepos,
+                    out_seki,
+                    out_scorebelief_logprobs,
+                ) = self._forward_z2_heads(
+                    out,
+                    input_global_fp32,
+                    mask_fp32,
+                    mask_sum_hw_fp32,
+                    mask_sum_fp32,
+                    extra_outputs=extra_outputs,
+                )
+            else:
+                out_policy = self.policy_head(
+                    out,
+                    mask=mask_fp32,
+                    mask_sum_hw=mask_sum_hw_fp32,
+                    mask_sum=mask_sum_fp32,
+                    extra_outputs=extra_outputs
+                )
+                (
+                    out_value,
+                    out_miscvalue,
+                    out_moremiscvalue,
+                    out_ownership,
+                    out_scoring,
+                    out_futurepos,
+                    out_seki,
+                    out_scorebelief_logprobs,
+                ) = self.value_head(
+                    out,
+                    mask=mask_fp32,
+                    mask_sum_hw=mask_sum_hw_fp32,
+                    mask_sum=mask_sum_fp32,
+                    input_global=input_global_fp32,
+                    extra_outputs=extra_outputs
+                )
 
         if self.has_intermediate_head:
             return (
@@ -4595,12 +4672,41 @@ class Model(torch.nn.Module):
     # block's first norm just as it does in the single-graph path. The flex-attention block mask
     # is built between units.
 
+    def _forward_z2_heads(self, out_2b, input_global_2b_19, mask_2b, mask_sum_hw_2b, mask_sum_2b, extra_outputs):
+        from .z2_equivariant import combine_z2_value_outputs
+
+        h_u, h_v = out_2b.chunk(2, dim=0)
+        b_orig = h_u.shape[0]
+        h_uv = torch.cat((h_u, h_v), dim=1)
+        h_vu = torch.cat((h_v, h_u), dim=1)
+        mask_b = mask_2b[:b_orig]
+        mask_sum_hw_b = mask_sum_hw_2b[:b_orig]
+        mask_sum_b = 0.5 * mask_sum_2b
+
+        out_policy = self.policy_head(
+            h_uv,
+            mask=mask_b,
+            mask_sum_hw=mask_sum_hw_b,
+            mask_sum=mask_sum_b,
+            extra_outputs=extra_outputs,
+        )
+        val_outputs_2b = self.value_head(
+            torch.cat((h_uv, h_vu), dim=0),
+            mask=mask_2b,
+            mask_sum_hw=mask_sum_hw_2b,
+            mask_sum=mask_sum_2b,
+            input_global=input_global_2b_19,
+            extra_outputs=extra_outputs,
+        )
+        return (out_policy,) + combine_z2_value_outputs(val_outputs_2b)
+
     def disable_fused_attention_kernels(self) -> bool:
         """Turn off the fused Q/K/V projection and the fused RoPE custom ops in every attention block
         (see trainloop_helpers.configure_model_for_compile). Returns whether anything changed."""
+        from .z2_equivariant import Z2TransformerAttentionBlock
         changed = False
         for m in self.modules():
-            if isinstance(m, TransformerAttentionBlock) and (m.fused_qkv_proj or m.fused_rope_backward):
+            if isinstance(m, (TransformerAttentionBlock, Z2TransformerAttentionBlock)) and (m.fused_qkv_proj or m.fused_rope_backward):
                 m.fused_qkv_proj = False
                 m.fused_rope_backward = False
                 changed = True
@@ -4622,10 +4728,16 @@ class Model(torch.nn.Module):
         if not (self.supports_per_block_compile() and self.transformer_seq_layout):
             return False
         from .board_attention import is_supported
+        from .z2_equivariant import Z2TransformerAttentionBlock
         for m in self.modules():
             if isinstance(m, TransformerAttentionBlock):
                 if not (m.fused_qkv_proj and m.fused_rope_backward and m.learnable_rope and m.n_rep == 1
                         and not m.inline_registers and not (m.use_gab or m.use_tab)
+                        and (FUSED_QK_NORM or not m.use_qk_norm)
+                        and is_supported(m.q_head_dim, m.v_head_dim)):
+                    return False
+            elif isinstance(m, Z2TransformerAttentionBlock):
+                if not (m.fused_qkv_proj and m.fused_rope_backward and m.learnable_rope and m.n_rep == 1
                         and (FUSED_QK_NORM or not m.use_qk_norm)
                         and is_supported(m.q_head_dim, m.v_head_dim)):
                     return False
@@ -4634,7 +4746,7 @@ class Model(torch.nn.Module):
     @torch._dynamo.disable(recursive=False)
     def _forward_per_block_units(self, input_spatial, input_global):
         assert self.supports_per_block_compile()
-        out, mask, mask_sum_hw, mask_sum = self._per_block_embed(input_spatial, input_global)
+        out, mask, mask_sum_hw, mask_sum, input_global_head = self._per_block_embed(input_spatial, input_global)
         batch_size, _, orig_H, orig_W = mask.shape
 
         block_shared_data = {}
@@ -4649,6 +4761,16 @@ class Model(torch.nn.Module):
             self._prepacked_tokens = None
             if prepacked is not None:
                 packed, packed_index = prepacked
+                if self.color_equivariant_z2:
+                    b_orig = batch_size // 2
+                    t_half = packed_index.shape[0]
+                    pos_v = torch.stack((packed.pos[0], packed.pos[1] + b_orig), dim=0)
+                    packed = PackedTokens(
+                        pos=torch.cat((packed.pos, pos_v), dim=1),
+                        cu_seqlens=torch.cat((packed.cu_seqlens, packed.cu_seqlens[1:] + t_half), dim=0),
+                        max_seqlen=packed.max_seqlen,
+                    )
+                    packed_index = torch.cat((packed_index, packed_index + b_orig * orig_H * orig_W), dim=0)
             else:
                 packed, packed_index = _pack_board_tokens(mask)
             block_shared_data[PACKED_TOKENS] = packed
@@ -4685,20 +4807,28 @@ class Model(torch.nn.Module):
             out = out.new_zeros((batch_size * orig_H * orig_W, out.shape[2])).index_copy(0, packed_index, out[0])
             out = out.view(batch_size, orig_H * orig_W, -1)
         ub_list = block_shared_data[ATTN_LOGIT_UB]["ubs"] if self.attn_logit_penalty_cap is not None else None
-        return self._per_block_finish(out, residual, input_global, mask, mask_sum_hw, mask_sum, orig_H, orig_W, ub_list)
+        return self._per_block_finish(out, residual, input_global_head, mask, mask_sum_hw, mask_sum, orig_H, orig_W, ub_list)
 
     def _per_block_embed(self, input_spatial, input_global):
+        if self.color_equivariant_z2:
+            from .z2_equivariant import build_z2_twin_inputs
+            input_spatial, input_global_emb, input_global_head = build_z2_twin_inputs(
+                input_spatial, input_global, self._z2_bin_perm, self._z2_glob_mult
+            )
+        else:
+            input_global_emb = input_global
+            input_global_head = input_global
         mask = input_spatial[:, 0:1, :, :].contiguous()
         mask_sum_hw = torch.sum(mask, dim=(2, 3), keepdim=True)
         mask_sum = torch.sum(mask)
         x_spatial = self.conv_spatial(input_spatial)
-        x_global = self.linear_global(input_global).unsqueeze(-1).unsqueeze(-1)
+        x_global = self.linear_global(input_global_emb).unsqueeze(-1).unsqueeze(-1)
         out = x_spatial + x_global
         if self.transformer_seq_layout:
             seq_B, seq_C, seq_H, seq_W = out.shape
             assert seq_H == self.pos_len and seq_W == self.pos_len
             out = out.view(seq_B, seq_C, seq_H * seq_W).transpose(1, 2).contiguous()
-        return out, mask, mask_sum_hw, mask_sum
+        return out, mask, mask_sum_hw, mask_sum, input_global_head
 
     def _per_block_trunk_unit(self, block, out, residual_in, mask, mask_sum_hw, mask_sum, block_shared_data):
         if residual_in is not None:
@@ -4728,6 +4858,10 @@ class Model(torch.nn.Module):
             mask_sum_hw_fp32 = mask_sum_hw.float()
             mask_sum_fp32 = mask_sum.float()
             input_global_fp32 = input_global.float()
+            if self.color_equivariant_z2:
+                return (self._forward_z2_heads(
+                    out, input_global_fp32, mask_fp32, mask_sum_hw_fp32, mask_sum_fp32, extra_outputs=None,
+                ),)
             pol_pre = None
             val_pre = None
             if (
