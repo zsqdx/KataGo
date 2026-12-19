@@ -38,7 +38,8 @@ __device__ __forceinline__ uint4 ld_global_cs_v4_u32(const void* ptr) {
 __device__ __forceinline__ void st_global_wb_v4_u32(void* ptr, uint4 v) {
     asm volatile("st.global.wb.v4.b32 [%0], {%1, %2, %3, %4};"
                  :
-                 : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+                 : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
 }
 
 // Unpack two little-endian BF16 values from a 32-bit word into (even, odd) FP32.
@@ -50,9 +51,15 @@ __device__ __forceinline__ void bf16x2_to_f32x2(uint32_t u, float& f0, float& f1
 // Pack (even, odd) FP32 values into two little-endian BF16s (round-to-nearest-even).
 // PTX cvt.rn.bf16x2.f32 d, a, b places `a` in high 16 bits and `b` in low 16 bits.
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2(float f0, float f1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
     return out;
+#else
+    uint32_t lo = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(f0)));
+    uint32_t hi = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(f1)));
+    return lo | (hi << 16);
+#endif
 }
 
 __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {
@@ -74,9 +81,9 @@ __device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float x) {
 // Must be called convergently by all 32 lanes of a warp.
 __device__ __forceinline__ float subwarp4_reduce_sum(float v) {
     float tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 1, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 1, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 2, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 2, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
     return v;
 }
@@ -85,11 +92,11 @@ __device__ __forceinline__ float subwarp4_reduce_sum(float v) {
 // Must be called convergently by all 32 lanes of a warp.
 __device__ __forceinline__ float warp_reduce_stride4_sum(float v) {
     float tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 16, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 16, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 8, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 8, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 4, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 4, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
     return v;
 }
@@ -97,15 +104,15 @@ __device__ __forceinline__ float warp_reduce_stride4_sum(float v) {
 // Full 32-lane warp sum reduction (used by generic fallback kernels).
 __device__ __forceinline__ float warp_reduce_all_sum(float v) {
     float tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 16, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 16, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 8, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 8, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 4, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 4, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 2, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 2, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
-    asm("shfl.sync.bfly.b32 %0, %1, 1, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
+    asm volatile("shfl.sync.bfly.b32 %0, %1, 1, 0x1f, 0xffffffff;" : "=f"(tmp) : "f"(v));
     v += tmp;
     return v;
 }

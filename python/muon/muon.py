@@ -468,11 +468,12 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                 group["eps"] = group.get("eps", adam_eps)
                 group["weight_decay"] = group.get("weight_decay", 0)
         super().__init__(param_groups, dict())
-        self.use_fused_aux_adam = _env_flag("KATAGO_MUON_FUSED_AUX_ADAM", default=True)
-        self._fused_adam_step_cache = {}
-        self._use_ns_cudagraph = _env_flag("KATAGO_MUON_NS_CUDAGRAPH", default=True)
+        self._use_ns_cudagraph = (
+            _env_flag("KATAGO_MUON_NS_CUDAGRAPH", default=False)
+            and _NS_COMPILE_MODE not in ("max-autotune", "reduce-overhead")
+        )
         self._ns_cudagraphs = {}
-        self._use_ptx_apply = _env_flag("KATAGO_PTX_KERNELS", default=True)
+        self._use_ptx_apply = _env_flag("KATAGO_PTX_KERNELS", default=False)
         self._ptx_apply_mod = False
         self._ptx_floor_cache = {}
 
@@ -509,7 +510,6 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                     )
                     return
         super().load_state_dict(state_dict)
-        self._fused_adam_step_cache.clear()
         self._ns_cudagraphs.clear()
 
     def set_weight_decay_floor_norms(self, floor_norms):
@@ -660,7 +660,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                     self._ptx_apply_mod = None
             if (
                 self._ptx_apply_mod is not None
-                and all(p.is_cuda and p.dtype == torch.float32 for p in params)
+                and all(p.is_cuda and p.dtype == torch.float32 and p.is_contiguous() for p in params)
                 and all(u.is_cuda and u.dtype in (torch.bfloat16, torch.float32, torch.float16) for u in updates)
             ):
                 scales = [
@@ -835,7 +835,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                         any_plain = any(not e[2] for e in chunk)
                         any_trans = any(e[2] for e in chunk)
                         orth_plain = orthogonalized.clone(memory_format=torch.contiguous_format) if any_plain else None
-                        orth_trans = orthogonalized.mT.contiguous() if any_trans else None
+                        orth_trans = orthogonalized.mT.clone(memory_format=torch.contiguous_format) if any_trans else None
                         for idx_in_chunk, (p, _, was_transposed, state) in enumerate(chunk):
                             upd = orth_trans[idx_in_chunk] if was_transposed else orth_plain[idx_in_chunk]
                             deferred_updates[p] = upd.reshape(p.shape)
@@ -948,52 +948,6 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         adam_lr = group["lr"]
         wd = group["weight_decay"]
         for step, entries in entries_by_step.items():
-            has_floors = wd != 0.0 and len(self.weight_decay_floor_norms) > 0
-            if has_floors:
-                plain_entries = [e for e in entries if e[0].dim() < 2 or e[0] not in self.weight_decay_floor_norms]
-                floored_entries = [e for e in entries if e[0].dim() >= 2 and e[0] in self.weight_decay_floor_norms]
-            else:
-                plain_entries = entries
-                floored_entries = []
-
-            if (
-                self.use_fused_aux_adam
-                and len(plain_entries) > 0
-                and plain_entries[0][0].is_cuda
-                and hasattr(torch, "_fused_adamw_")
-                and all(p.is_cuda and p.dtype == torch.float32 and g.dtype == torch.float32 for p, g, _, _ in plain_entries)
-            ):
-                p_params, p_grads, p_avgs, p_avg_sqs = map(list, zip(*plain_entries))
-                dev = p_params[0].device
-                cached = self._fused_adam_step_cache.get(dev)
-                if cached is not None and cached[0] == step:
-                    step_t = cached[1]
-                elif cached is not None and cached[0] + 1 == step:
-                    step_t = cached[1]
-                    step_t.add_(1.0)
-                    self._fused_adam_step_cache[dev] = (step, step_t)
-                else:
-                    step_t = torch.tensor(float(step), dtype=torch.float32, device=dev)
-                    self._fused_adam_step_cache[dev] = (step, step_t)
-                torch._fused_adamw_(
-                    p_params,
-                    p_grads,
-                    p_avgs,
-                    p_avg_sqs,
-                    [],
-                    [step_t] * len(p_params),
-                    amsgrad=False,
-                    lr=float(adam_lr),
-                    beta1=float(beta1),
-                    beta2=float(beta2),
-                    weight_decay=float(wd),
-                    eps=float(group["eps"]),
-                    maximize=False,
-                )
-                entries = floored_entries
-                if len(entries) == 0:
-                    continue
-
             params, grads, exp_avgs, exp_avg_sqs = map(list, zip(*entries))
             torch._foreach_lerp_(exp_avgs, grads, 1 - beta1)
             grads_sq = torch._foreach_mul(grads, grads)

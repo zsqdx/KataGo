@@ -126,12 +126,12 @@ def _attn_bwd_kernel(Q, K, V, DO, LSE, DELTA, KM, DQ32, DK, DV, scale, scale_log
             p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
             p = tl.where(kvalid[None, :] & mask_m[:, None], p, 0.0)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
             ds_lo = ds.to(q.dtype)
             dk += tl.dot(tl.trans(ds_lo), q)
-            tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], tl.dot(ds_lo, k) * scale,
+            tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], tl.dot(ds_lo, k),
                           mask=mask_m[:, None], sem="relaxed")
-    tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty), mask=mask_n[:, None])
+    tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=mask_n[:, None])
     tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
 
 
@@ -296,12 +296,12 @@ def _varlen_bwd_kernel(Q, K, V, DO, LSE, DELTA, CU, DQ32, DK, DV, scale, scale_l
             p = tl.exp2(_dot(q, tl.trans(k), IEEE) * scale_log2 - lse[:, None])
             p = tl.where(mask_n[None, :] & mask_m[:, None], p, 0.0)
             dv += _dot(tl.trans(p.to(do.dtype)), do, IEEE)
-            ds = p * (_dot(do, tl.trans(v), IEEE) - delta[:, None])
+            ds = p * (_dot(do, tl.trans(v), IEEE) - delta[:, None]) * scale
             ds_lo = ds.to(q.dtype)
             dk += _dot(tl.trans(ds_lo), q, IEEE)
-            tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], _dot(ds_lo, k, IEEE) * scale,
+            tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], _dot(ds_lo, k, IEEE),
                           mask=mask_m[:, None], sem="relaxed")
-        tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty),
+        tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], dk.to(DK.dtype.element_ty),
                  mask=mask_n[:, None])
         tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
 
@@ -395,7 +395,7 @@ def _varlen_bwd_dq_tma_kernel(
             k = k_desc.load([row_base + n0, 0])
             v = v_desc.load([row_base + n0, 0])
             p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
             dq = tl.dot(ds.to(k.dtype), k, dq)
 
         n0 = full_n * BLOCK_N
@@ -406,10 +406,10 @@ def _varlen_bwd_dq_tma_kernel(
             v = tl.where(mask_n[:, None], v_desc.load([row_base + n0, 0]), 0.0)
             p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
             p = tl.where(mask_m[:, None] & mask_n[None, :], p, 0.0)
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
             dq = tl.dot(ds.to(k.dtype), k, dq)
 
-        tl.store(DQ + base + offs_m[:, None] * D + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty), mask=mask_m[:, None])
+        tl.store(DQ + base + offs_m[:, None] * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=mask_m[:, None])
 
 
 @triton.jit
@@ -445,7 +445,7 @@ def _varlen_bwd_dkv_tma_kernel(
             delta = tl.load(DELTA + row_base64 + m0 + tl.arange(0, BLOCK_M))
             p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
             dv = tl.dot(p_t.to(do.dtype), do, dv)
-            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :])
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * scale
             dk = tl.dot(ds_t.to(q.dtype), q, dk)
 
         m0 = full_m * BLOCK_M
@@ -459,10 +459,10 @@ def _varlen_bwd_dkv_tma_kernel(
             p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
             p_t = tl.where(mask_n[:, None] & mask_m[None, :], p_t, 0.0)
             dv = tl.dot(p_t.to(do.dtype), do, dv)
-            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :])
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * scale
             dk = tl.dot(ds_t.to(q.dtype), q, dk)
 
-        tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty), mask=mask_n[:, None])
+        tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=mask_n[:, None])
         tl.store(DV + base + offs_n[:, None] * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
 
 

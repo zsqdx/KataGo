@@ -324,8 +324,9 @@ def interleave_rows(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
 
 def _tma_ready(t: torch.Tensor) -> torch.Tensor:
     # TMA needs a 16-byte aligned base address and row stride, and unit stride along rows.
+    # A sliced tensor can already be contiguous yet unaligned, where .contiguous() is a no-op.
     if not t.is_contiguous() or t.data_ptr() % 16 != 0:
-        t = t.contiguous()
+        t = t.clone(memory_format=torch.contiguous_format)
     return t
 
 
@@ -348,8 +349,10 @@ def _persistent_fwd_impl(x: torch.Tensor, w13i: torch.Tensor, cfg=None) -> torch
     m, k = x.shape
     n = w13i.shape[0] // 2
     assert w13i.shape[1] == k and k % cfg["BLOCK_K"] == 0 and n % cfg["BLOCK_N"] == 0
-    x, w13i = _tma_ready(x), _tma_ready(w13i)
     h = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    if m == 0:
+        return h
+    x, w13i = _tma_ready(x), _tma_ready(w13i)
     descriptors = (
         TensorDescriptor.from_tensor(x, [cfg["BLOCK_M"], cfg["BLOCK_K"]]),
         TensorDescriptor.from_tensor(w13i, [2 * cfg["BLOCK_N"], cfg["BLOCK_K"]]),
@@ -365,8 +368,10 @@ def _persistent_bwd_impl(x: torch.Tensor, w13i: torch.Tensor, dh: torch.Tensor, 
     m, k = x.shape
     n = w13i.shape[0] // 2
     assert dh.shape == (m, n) and dh.dtype == x.dtype and k % cfg["BLOCK_K"] == 0 and n % cfg["BLOCK_N"] == 0
-    x, w13i, dh = _tma_ready(x), _tma_ready(w13i), _tma_ready(dh)
     d13 = torch.empty((m, 2 * n), dtype=x.dtype, device=x.device)
+    if m == 0:
+        return d13
+    x, w13i, dh = _tma_ready(x), _tma_ready(w13i), _tma_ready(dh)
     descriptors = (
         TensorDescriptor.from_tensor(x, [cfg["BLOCK_M"], cfg["BLOCK_K"]]),
         TensorDescriptor.from_tensor(w13i, [2 * cfg["BLOCK_N"], cfg["BLOCK_K"]]),
@@ -404,6 +409,8 @@ def _fwd_impl(x: torch.Tensor, w13: torch.Tensor) -> torch.Tensor:
     w1 = w13[:n]
     w2 = w13[n:]
     h = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    if m == 0:
+        return h
     cfg = _FWD_CONFIG
     grid = (triton.cdiv(m, cfg["BLOCK_M"]) * triton.cdiv(n, cfg["BLOCK_N"]),)
     _dual_gemm_swiglu_fwd_kernel[grid](
@@ -427,6 +434,8 @@ def _bwd_intermediates_impl(x: torch.Tensor, w13: torch.Tensor, dh: torch.Tensor
     w1 = w13[:n]
     w2 = w13[n:]
     d13 = torch.empty((m, 2 * n), dtype=x.dtype, device=x.device)
+    if m == 0:
+        return d13
     cfg = _BWD_CONFIG
     grid = (triton.cdiv(m, cfg["BLOCK_M"]) * triton.cdiv(n, cfg["BLOCK_N"]),)
     _dual_gemm_swiglu_bwd_kernel[grid](

@@ -455,6 +455,9 @@ class StepNormTracker:
                 old_params[name] = param.data.detach().clone()
         self.old_params = old_params
 
+    def discard(self):
+        self.old_params = None
+
     def record(self, ddp_model, metrics):
         if self.old_params is None:
             return
@@ -763,6 +766,7 @@ def prefetch_batches(batch_iterator, depth: int = 2):
     if not env_flag("KATAGO_DATA_PREFETCH_THREAD", default=True):
         yield from batch_iterator
         return
+    caller_dev = torch.cuda.current_device() if torch.cuda.is_available() else None
     use_async_stream = env_flag("KATAGO_ASYNC_PREFETCH_STREAM", default=True) and torch.cuda.is_available()
     batches = queue.Queue(maxsize=max(1, depth))
     done = object()
@@ -778,16 +782,22 @@ def prefetch_batches(batch_iterator, depth: int = 2):
         return False
 
     def worker():
+        if caller_dev is not None:
+            torch.cuda.set_device(caller_dev)
         _PREFETCH_TLS.use_async_stream = use_async_stream
         try:
             for batch in batch_iterator:
-                if not put(batch):
+                if stop.is_set() or not put(batch) or stop.is_set():
                     return
             put(done)
         except BaseException as e:  # re-raised in the consumer
             put(e)
         finally:
-            _PREFETCH_TLS.use_async_stream = False
+            try:
+                if hasattr(batch_iterator, "close"):
+                    batch_iterator.close()
+            finally:
+                _PREFETCH_TLS.use_async_stream = False
 
     thread = threading.Thread(target=worker, name="katago-data-prefetch", daemon=True)
     thread.start()
@@ -811,3 +821,9 @@ def prefetch_batches(batch_iterator, depth: int = 2):
             yield item
     finally:
         stop.set()
+        while True:
+            try:
+                batches.get_nowait()
+            except queue.Empty:
+                break
+        thread.join(timeout=5.0)

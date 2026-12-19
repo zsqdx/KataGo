@@ -31,7 +31,7 @@ def load_model_state_dict(state_dict):
     return model_state_dict
 
 def load_swa_model_state_dict(state_dict):
-    if "swa_model" not in state_dict:
+    if state_dict.get("swa_model") is None:
         return None
     swa_model_state_dict = {}
     for key in state_dict["swa_model"]:

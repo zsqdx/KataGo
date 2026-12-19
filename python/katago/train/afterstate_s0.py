@@ -233,11 +233,15 @@ def augment_shard_with_s0(
     s0_glob_all = global_input.copy()
     pol_next_all = np.ones((n, 2, 362), dtype=policy_targets.dtype)
     g_next_all = global_targets.copy()
+    g_next_all[:, 24] = 1.0
     g_next_all[:, 25] = 0.0
     g_next_all[:, 26] = 0.0
+    g_next_all[:, 27] = 0.0
     g_next_all[:, 28] = 0.0
     g_next_all[:, 29] = 0.0
     g_next_all[:, 33] = 0.0
+    g_next_all[:, 34] = 0.0
+    g_next_all[:, 35] = 1.0
     sd_next_all = score_distr[:, ::-1].copy()
     val_next_all = np.zeros_like(value_targets)
 

@@ -210,6 +210,48 @@ def check_cuda_mma_pv_bound(model, ignore_limit):
                 raise ValueError(msg)
 
 
+@torch.no_grad()
+def check_qkn_fp16_scale_bound(model, ignore_limit):
+    # After RMSNorm, a unit-RMS vector of length d_head can have an entry up to sqrt(d_head),
+    # so multiplying by q_norm.weight or k_norm.weight can produce up to sqrt(d_head) * max(|w|).
+    # Even if the product bound passes (e.g. tiny w_k, huge w_q), an imbalanced scale can overflow
+    # FP16 (max 65504) inside applyQKNormHalfKernel.
+    limit = 60000.0
+    bounds = []
+    for block in model.modules():
+        if not isinstance(block, TransformerAttentionBlock) or not block.use_qk_norm:
+            continue
+        if not (torch.isfinite(block.q_norm.weight).all() and torch.isfinite(block.k_norm.weight).all()):
+            raise ValueError(f"Nonfinite QK-Norm weights for layer {block.name}.")
+        wq_max = block.q_norm.weight.double().abs().max().item()
+        wk_max = block.k_norm.weight.double().abs().max().item()
+        bound = math.sqrt(block.q_head_dim) * max(wq_max, wk_max)
+        if not math.isfinite(bound):
+            raise ValueError(f"Nonfinite QK-Norm FP16 scale bound for layer {block.name}.")
+        bounds.append((bound, block.name))
+
+    if bounds:
+        worst, name = max(bounds)
+        logging.info(f"Data-free QK-Norm FP16 scale bound, max over {len(bounds)} layers: {name}={worst:.8g}")
+        if worst >= limit:
+            msg = (
+                f"Layer {name}'s QK-Norm FP16 scale bound of {worst:.8g} reaches/exceeds the limit of "
+                f"{limit:.0f} (sqrt(d_head) * max(|w_q|, |w_k|)) for FP16 applyQKNormHalfKernel. "
+                f"Use -ignore-attn-logit-bound to export anyway."
+            )
+            if ignore_limit:
+                logging.warning("WARNING (-ignore-attn-logit-bound): " + msg)
+            else:
+                raise ValueError(msg)
+
+
+@torch.no_grad()
+def check_model_params_finite(model):
+    for name, p in model.named_parameters():
+        if not torch.isfinite(p).all():
+            raise ValueError(f"Nonfinite parameter {name!r} in model_to_export; refusing to export.")
+
+
 #Command and args-------------------------------------------------------------------
 
 description = """
@@ -293,6 +335,11 @@ def main(args):
 
     attn_logit_bounds = compute_attn_logit_dataless_bounds(model_to_export)
     if len(attn_logit_bounds) > 0:
+        for bname, val in attn_logit_bounds.items():
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"Nonfinite attention logit bound for layer {bname} ({val}). Check its Q, K, and RMSNorm weights."
+                )
         top = sorted(attn_logit_bounds.items(), key=lambda kv: -kv[1])[:5]
         logging.info(
             f"Data-free attention logit bound, max over {len(attn_logit_bounds)} layers: "
@@ -315,7 +362,9 @@ def main(args):
             else:
                 raise Exception(msg)
 
+    check_qkn_fp16_scale_bound(model_to_export, args["ignore_attn_logit_bound"])
     check_cuda_mma_pv_bound(model_to_export, args["ignore_attn_pv_bound"])
+    check_model_params_finite(model_to_export)
 
     # WRITING MODEL ----------------------------------------------------------------
     extension = ".bin"

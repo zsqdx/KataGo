@@ -24,6 +24,7 @@ Statistical & format guarantees:
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import datetime
@@ -46,8 +47,15 @@ import zipfile
 from typing import Any
 
 import numpy as np
-from isal import igzip, isal_zlib
-import zstandard as zstd
+try:
+    from isal import igzip, isal_zlib
+except ImportError:
+    import gzip as igzip  # type: ignore[no-redef]
+    import zlib as isal_zlib  # type: ignore[no-redef]
+try:
+    import zstandard as zstd
+except ImportError:
+    zstd = None  # type: ignore[assignment]
 
 try:
     from zlib_ng import zlib_ng as _zlib_ng
@@ -87,14 +95,21 @@ def parse_npy_bytes(buf: bytes) -> np.ndarray:
         hlen = struct.unpack_from("<H", buf, 8)[0]
         off = 10 + hlen
         hdr = buf[10:off].decode("latin1")
-    elif ver in (2, 3):
+    elif ver == 2:
         hlen = struct.unpack_from("<I", buf, 8)[0]
         off = 12 + hlen
         hdr = buf[12:off].decode("latin1")
+    elif ver == 3:
+        hlen = struct.unpack_from("<I", buf, 8)[0]
+        off = 12 + hlen
+        hdr = buf[12:off].decode("utf-8")
     else:
         raise ValueError(f"Unsupported .npy version {ver}")
-    d = eval(hdr, {"__builtins__": None}, {})
-    return np.frombuffer(buf, dtype=np.dtype(d["descr"]), offset=off).reshape(d["shape"])
+    d = ast.literal_eval(hdr)
+    arr = np.frombuffer(buf, dtype=np.dtype(d["descr"]), offset=off)
+    if d.get("fortran_order", False):
+        return np.ascontiguousarray(arr.reshape(d["shape"], order="F"))
+    return arr.reshape(d["shape"])
 
 
 def fast_read_npz_isal(raw_zip: bytes) -> dict[str, np.ndarray]:
@@ -113,6 +128,13 @@ def fast_read_npz_isal(raw_zip: bytes) -> dict[str, np.ndarray]:
                 raw = isal_zlib.decompress(mv[data_off : data_off + info.compress_size], -15)
             else:
                 raw = zf.read(info)
+            if len(raw) != info.file_size:
+                raise ValueError(f"Size mismatch for {info.filename}: got {len(raw)}, expected {info.file_size}")
+            if (isal_zlib.crc32(raw) & 0xFFFFFFFF) != info.CRC:
+                raise ValueError(
+                    f"CRC-32 mismatch for {info.filename}: "
+                    f"got {isal_zlib.crc32(raw) & 0xFFFFFFFF:#x}, expected {info.CRC:#x}"
+                )
             out[name] = parse_npy_bytes(raw)
     return out
 
@@ -293,6 +315,91 @@ def flush_buffer_to_buckets(
     return n
 
 
+def exclude_set_sha256(exclude_basenames: set[str] | None) -> str:
+    if not exclude_basenames:
+        return ""
+    h = hashlib.sha256()
+    for name in sorted(exclude_basenames):
+        h.update(name.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def extract_teacher_name(member_name: str) -> str:
+    parts = [p for p in member_name.split("/") if p and p != "."]
+    for p in parts:
+        if "kata1-" in p:
+            return p
+    return parts[-2] if len(parts) >= 2 else "unknown"
+
+
+def matches_teacher_filter(member_name: str, teacher_filter: str) -> bool:
+    if not teacher_filter:
+        return True
+    return teacher_filter in extract_teacher_name(member_name)
+
+
+def is_day_manifest_valid(
+    manifest: dict[str, Any],
+    exclude_basenames: set[str] | None,
+    num_train_buckets: int | None = None,
+    num_val_buckets: int | None = None,
+    val_frac: float | None = None,
+    teacher_filter: str | None = None,
+) -> bool:
+    """Return True only if a cached per-day manifest is verified and matches the requested configuration."""
+    if not manifest.get("verified"):
+        return False
+    if num_train_buckets is not None and manifest.get("num_train_buckets") != num_train_buckets:
+        return False
+    if num_val_buckets is not None and manifest.get("num_val_buckets") != num_val_buckets:
+        return False
+    if val_frac is not None:
+        m_vf = manifest.get("val_frac")
+        if m_vf is None or abs(float(m_vf) - float(val_frac)) > 1e-12:
+            return False
+    if teacher_filter is not None and manifest.get("teacher_filter") != teacher_filter:
+        return False
+    if exclude_basenames:
+        if int(manifest.get("excluded_files", 0)) <= 0:
+            return False
+        if manifest.get("holdout_sha") != exclude_set_sha256(exclude_basenames):
+            return False
+        if manifest.get("exclude_count") != len(exclude_basenames):
+            return False
+    else:
+        if int(manifest.get("excluded_files", 0)) > 0:
+            return False
+    return True
+
+
+def is_holdout_cache_valid(
+    cached: dict[str, Any],
+    eval_dir: Path,
+    source_tgz_name: str,
+    teacher_filter: str,
+    holdout_files_count: int,
+    dev_rows_target: int = 8192,
+    holdout_rows_target: int = 16384,
+) -> bool:
+    """Return True only if cached holdout manifest and both output .npz files match all parameters."""
+    if cached.get("source_tgz") != source_tgz_name:
+        return False
+    if cached.get("teacher_filter") != teacher_filter:
+        return False
+    if cached.get("holdout_files_count") != holdout_files_count:
+        return False
+    if cached.get("dev_rows_target") != dev_rows_target:
+        return False
+    if cached.get("holdout_rows_target") != holdout_rows_target:
+        return False
+    if not (eval_dir / "tf3_dev_8192.npz").is_file():
+        return False
+    if not (eval_dir / "tf3_holdout_16384.npz").is_file():
+        return False
+    return True
+
+
 def scatter_one_day_worker(
     args: tuple[str, str, str, str, int, int, int, float, set[str] | None, int, bool]
 ) -> dict[str, Any]:
@@ -315,7 +422,14 @@ def scatter_one_day_worker(
     if done_marker.is_file():
         try:
             m = json.loads(done_marker.read_text())
-            if m.get("verified"):
+            if is_day_manifest_valid(
+                m,
+                exclude_basenames,
+                num_train_buckets=num_train_buckets,
+                num_val_buckets=num_val_buckets,
+                val_frac=val_frac,
+                teacher_filter=teacher_filter,
+            ):
                 if delete_tgz_after and os.path.isfile(tgz_path_str):
                     os.unlink(tgz_path_str)
                 return m
@@ -359,16 +473,8 @@ def scatter_one_day_worker(
             for member in tf:
                 if not member.isfile() or not member.name.endswith(".npz"):
                     continue
-                parts = [p for p in member.name.split("/") if p and p != "."]
-                teacher = None
-                for p in parts:
-                    if "kata1-" in p:
-                        teacher = p
-                        break
-                if teacher is None:
-                    teacher = parts[-2] if len(parts) >= 2 else "unknown"
-
-                if teacher_filter and teacher_filter not in teacher:
+                teacher = extract_teacher_name(member.name)
+                if not matches_teacher_filter(member.name, teacher_filter):
                     skipped_non_tf3[teacher] += 1
                     continue
 
@@ -434,6 +540,12 @@ def scatter_one_day_worker(
         "val_rows": val_rows_total,
         "excluded_files": excluded_files,
         "excluded_rows": excluded_rows,
+        "exclude_count": len(exclude_basenames) if exclude_basenames else 0,
+        "holdout_sha": exclude_set_sha256(exclude_basenames),
+        "num_train_buckets": num_train_buckets,
+        "num_val_buckets": num_val_buckets,
+        "val_frac": val_frac,
+        "teacher_filter": teacher_filter,
         "bad_files": bad_files,
         "teacher_files": dict(teacher_files),
         "teacher_rows": dict(teacher_rows),
@@ -461,8 +573,21 @@ def extract_chronological_holdout_from_tgz(
     manifest_p = eval_dir / "holdout_manifest.json"
     excl_p = eval_dir / "holdout_exclude_basenames.txt"
     if manifest_p.is_file() and excl_p.is_file():
-        excl = set(ln.strip() for ln in excl_p.read_text().splitlines() if ln.strip())
-        return excl, json.loads(manifest_p.read_text())
+        try:
+            cached = json.loads(manifest_p.read_text())
+            if is_holdout_cache_valid(
+                cached,
+                eval_dir=eval_dir,
+                source_tgz_name=newest_tgz.name,
+                teacher_filter=teacher_filter,
+                holdout_files_count=holdout_files_count,
+                dev_rows_target=dev_rows_target,
+                holdout_rows_target=holdout_rows_target,
+            ):
+                excl = set(ln.strip() for ln in excl_p.read_text().splitlines() if ln.strip())
+                return excl, cached
+        except Exception:
+            pass
 
     t0 = time.perf_counter()
     # Pass 1: collect (mtime, basename, member_name) + raw bytes for newest day
@@ -472,7 +597,7 @@ def extract_chronological_holdout_from_tgz(
             for member in tf:
                 if not member.isfile() or not member.name.endswith(".npz"):
                     continue
-                if teacher_filter and teacher_filter not in member.name:
+                if not matches_teacher_filter(member.name, teacher_filter):
                     continue
                 fobj = tf.extractfile(member)
                 if fobj is None:
@@ -486,7 +611,6 @@ def extract_chronological_holdout_from_tgz(
     dev_entries = held[: int(holdout_files_count * 0.4)]
     test_entries = held[int(holdout_files_count * 0.4) :]
     excl_set = {b for _, b, _ in held}
-    excl_p.write_text("\n".join(sorted(excl_set)) + "\n", encoding="utf8")
 
     def build_19x19_split(items: list[tuple[float, str, bytes]], target_n: int, seed: int) -> dict[str, np.ndarray]:
         rng = np.random.default_rng(seed)
@@ -526,6 +650,10 @@ def extract_chronological_holdout_from_tgz(
 
     info = {
         "source_tgz": newest_tgz.name,
+        "teacher_filter": teacher_filter,
+        "holdout_files_count": holdout_files_count,
+        "dev_rows_target": dev_rows_target,
+        "holdout_rows_target": holdout_rows_target,
         "total_tf3_files_in_newest_day": len(entries),
         "total_excluded_files": len(excl_set),
         "dev_files": len(dev_entries),
@@ -536,7 +664,12 @@ def extract_chronological_holdout_from_tgz(
         "holdout_path": str(hold_path),
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
-    manifest_p.write_text(json.dumps(info, indent=2) + "\n", encoding="utf8")
+    excl_tmp = excl_p.with_suffix(".txt.tmp")
+    excl_tmp.write_text("\n".join(sorted(excl_set)) + "\n", encoding="utf8")
+    os.replace(excl_tmp, excl_p)
+    manifest_tmp = manifest_p.with_suffix(".json.tmp")
+    manifest_tmp.write_text(json.dumps(info, indent=2) + "\n", encoding="utf8")
+    os.replace(manifest_tmp, manifest_p)
     print(
         f"[HOLDOUT] {newest_tgz.name}: excluded newest {len(excl_set)}/{len(entries)} files | "
         f"dev={info['dev_rows_19x19']} holdout={info['holdout_rows_19x19']} ({info['wall_sec']}s)",
@@ -762,8 +895,29 @@ def main() -> None:
             flush=True,
         )
         # Step A: download newest day first to build chronological zero-leakage holdout immediately
-        newest_manifest_p = bucket_dir / "_manifests" / f"{newest_date}.json"
-        if not newest_manifest_p.is_file() or not (out_dir / "eval" / "holdout_manifest.json").is_file():
+        eval_dir = out_dir / "eval"
+        holdout_manifest_p = eval_dir / "holdout_manifest.json"
+        holdout_excl_p = eval_dir / "holdout_exclude_basenames.txt"
+        cached_holdout: dict[str, Any] | None = None
+        if holdout_manifest_p.is_file() and holdout_excl_p.is_file():
+            try:
+                cand = json.loads(holdout_manifest_p.read_text())
+                if is_holdout_cache_valid(
+                    cand,
+                    eval_dir=eval_dir,
+                    source_tgz_name=newest_dm["filename"],
+                    teacher_filter=args.teacher_filter,
+                    holdout_files_count=args.holdout_files,
+                ):
+                    cached_holdout = cand
+            except Exception:
+                cached_holdout = None
+        if cached_holdout is not None:
+            holdout_info = cached_holdout
+            newest_exclude_set = set(
+                ln.strip() for ln in holdout_excl_p.read_text().splitlines() if ln.strip()
+            )
+        else:
             newest_tgz = download_single_tgz(newest_dm, raw_dir)
             newest_exclude_set, holdout_info = extract_chronological_holdout_from_tgz(
                 newest_tgz=newest_tgz,
@@ -771,21 +925,25 @@ def main() -> None:
                 teacher_filter=args.teacher_filter,
                 holdout_files_count=args.holdout_files,
             )
-        else:
-            holdout_info = json.loads((out_dir / "eval" / "holdout_manifest.json").read_text())
-            newest_exclude_set = set(
-                ln.strip() for ln in (out_dir / "eval" / "holdout_exclude_basenames.txt").read_text().splitlines() if ln.strip()
-            )
+        holdout_date = holdout_info["source_tgz"][:10]
 
         # Step B: stream-download remaining days with bounded pending .tgz count -> immediate P1 scatter -> unlink .tgz!
         todo_days: list[dict[str, Any]] = []
         done_rows = 0
         for dm in days:
             mp = bucket_dir / "_manifests" / f"{dm['date']}.json"
+            day_excl = newest_exclude_set if dm["date"] == holdout_date else None
             if mp.is_file():
                 try:
                     m = json.loads(mp.read_text())
-                    if m.get("verified"):
+                    if is_day_manifest_valid(
+                        m,
+                        day_excl,
+                        num_train_buckets=args.num_train_buckets,
+                        num_val_buckets=args.num_val_buckets,
+                        val_frac=args.val_frac,
+                        teacher_filter=args.teacher_filter,
+                    ):
                         manifests.append(m)
                         done_rows += m["train_rows"] + m["val_rows"]
                         continue
@@ -814,7 +972,7 @@ def main() -> None:
                             f"  [DL] {dm['filename']} ({sz_gb:.2f} GB in {time.perf_counter()-t_dl:.1f}s) | free={free_gib(bucket_dir):.1f} GiB",
                             flush=True,
                         )
-                        excl = newest_exclude_set if dm["date"] == newest_date else None
+                        excl = newest_exclude_set if dm["date"] == holdout_date else None
                         job = (
                             dm["date"],
                             str(tgz_p),
@@ -863,6 +1021,7 @@ def main() -> None:
         newest_tgz = tgz_files[-1]
         newest_date = newest_tgz.name[:10]
 
+        holdout_date: str | None = None
         if not args.phase1_only:
             newest_exclude_set, holdout_info = extract_chronological_holdout_from_tgz(
                 newest_tgz=newest_tgz,
@@ -870,13 +1029,14 @@ def main() -> None:
                 teacher_filter=args.teacher_filter,
                 holdout_files_count=args.holdout_files,
             )
+            holdout_date = holdout_info["source_tgz"][:10]
 
         jobs = []
         for tgz_p in tgz_files:
             d = tgz_p.name[:10]
             if args.exclude_date and d == args.exclude_date:
                 continue
-            excl = newest_exclude_set if (not args.phase1_only and d == newest_date) else None
+            excl = newest_exclude_set if (not args.phase1_only and holdout_date is not None and d == holdout_date) else None
             jobs.append((
                 d,
                 str(tgz_p),

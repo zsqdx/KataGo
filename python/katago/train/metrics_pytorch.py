@@ -418,7 +418,7 @@ class Metrics:
                     fanin = param.shape[1]
                 elif name.endswith(".gamma"):
                     fanin = 1
-                elif name.endwith(".beta"):
+                elif name.endswith(".beta"):
                     fanin = 1
                 else:
                     assert False, "unimplemented case to compute stats on parameter"
@@ -488,6 +488,8 @@ class Metrics:
         main_loss_scale,
         intermediate_loss_scale,
         include_model_norms=True,
+        optimistic_policy_weight_mult=1.0,
+        qvalue_color_flip_scale=1.0,
     ):
         results = self.metrics_dict_batchwise_single_heads_output(
             raw_model,
@@ -503,6 +505,8 @@ class Metrics:
             variance_time_loss_scale=variance_time_loss_scale,
             is_intermediate=False,
             include_model_norms=include_model_norms,
+            optimistic_policy_weight_mult=optimistic_policy_weight_mult,
+            qvalue_color_flip_scale=qvalue_color_flip_scale,
         )
         if main_loss_scale is not None:
             results["loss_sum"] = main_loss_scale * results["loss_sum"]
@@ -529,6 +533,8 @@ class Metrics:
                     seki_loss_scale=seki_loss_scale,
                     variance_time_loss_scale=variance_time_loss_scale,
                     is_intermediate=True,
+                    optimistic_policy_weight_mult=optimistic_policy_weight_mult,
+                    qvalue_color_flip_scale=qvalue_color_flip_scale,
                 )
                 for key,value in iresults.items():
                     if key != "loss_sum":
@@ -558,6 +564,45 @@ class Metrics:
         variance_time_loss_scale,
         is_intermediate,
         include_model_norms=True,
+        optimistic_policy_weight_mult=1.0,
+        qvalue_color_flip_scale=1.0,
+    ):
+        with torch.amp.autocast("cuda", enabled=False):
+            return self._metrics_dict_batchwise_single_heads_output_fp32(
+                raw_model,
+                model_output_postprocessed,
+                batch,
+                is_training=is_training,
+                soft_policy_weight_scale=soft_policy_weight_scale,
+                disable_optimistic_policy=disable_optimistic_policy,
+                meta_kata_only_soft_policy=meta_kata_only_soft_policy,
+                value_loss_scale=value_loss_scale,
+                td_value_loss_scales=td_value_loss_scales,
+                seki_loss_scale=seki_loss_scale,
+                variance_time_loss_scale=variance_time_loss_scale,
+                is_intermediate=is_intermediate,
+                include_model_norms=include_model_norms,
+                optimistic_policy_weight_mult=optimistic_policy_weight_mult,
+                qvalue_color_flip_scale=qvalue_color_flip_scale,
+            )
+
+    def _metrics_dict_batchwise_single_heads_output_fp32(
+        self,
+        raw_model,
+        model_output_postprocessed,
+        batch,
+        is_training,
+        soft_policy_weight_scale,
+        disable_optimistic_policy,
+        meta_kata_only_soft_policy,
+        value_loss_scale,
+        td_value_loss_scales,
+        seki_loss_scale,
+        variance_time_loss_scale,
+        is_intermediate,
+        include_model_norms=True,
+        optimistic_policy_weight_mult=1.0,
+        qvalue_color_flip_scale=1.0,
     ):
         (
             policy_logits,
@@ -575,7 +620,10 @@ class Metrics:
             pred_shortterm_value_error,
             pred_shortterm_score_error,
             scorebelief_logits,
-        ) = model_output_postprocessed
+        ) = (
+            t.float() if (t is not None and t.dtype != torch.float32) else t
+            for t in model_output_postprocessed
+        )
 
         input_binary_nchw = batch["binaryInputNCHW"]
         input_global_nc = batch["globalInputNC"]
@@ -693,11 +741,17 @@ class Metrics:
             global_weight,
         ).sum()
 
+        # Zero out optimistic policy on color-flipped rows (V7 binary plane 8 == 1 on-board)
+        # so optimistic heads are never trained backwards as pessimistic policy on flipped rows.
+        not_color_flipped = 1.0 - input_binary_nchw[:, 8, :, :].amax(dim=(1, 2))
+
         if raw_model.config["version"] <= 11:
             target_weight_longoptimistic_policy = torch.zeros_like(global_weight)
             loss_longoptimistic_policy = torch.zeros_like(loss_policy_player)
         elif disable_optimistic_policy:
-            target_weight_longoptimistic_policy = target_weight_policy_player * 0.5
+            target_weight_longoptimistic_policy = (
+                target_weight_policy_player * 0.5 * not_color_flipped * optimistic_policy_weight_mult
+            )
             loss_longoptimistic_policy = self.loss_policy_player_samplewise(
                 policy_logits[:, 4, :],
                 target_policy_player,
@@ -723,6 +777,8 @@ class Metrics:
                 target_weight_longoptimistic_policy
                 * target_weight_policy_player # game has normal target
                 * target_weight_ownership # and also actually ended in full ownership and score, not a sidepos
+                * not_color_flipped # never train optimistic policy on color-flipped rows
+                * optimistic_policy_weight_mult
             )
             loss_longoptimistic_policy = self.loss_policy_player_samplewise(
                 policy_logits[:, 4, :],
@@ -740,7 +796,9 @@ class Metrics:
             target_weight_shortoptimistic_policy = torch.zeros_like(global_weight)
             loss_shortoptimistic_policy = torch.zeros_like(loss_policy_player)
         elif disable_optimistic_policy:
-            target_weight_shortoptimistic_policy = target_weight_policy_player * 0.5
+            target_weight_shortoptimistic_policy = (
+                target_weight_policy_player * 0.5 * not_color_flipped * optimistic_policy_weight_mult
+            )
             loss_shortoptimistic_policy = self.loss_policy_player_samplewise(
                 policy_logits[:, 5, :],
                 target_policy_player,
@@ -767,6 +825,8 @@ class Metrics:
                 target_weight_shortoptimistic_policy
                 * target_weight_policy_player # game has normal target
                 * target_weight_ownership # and also actually ended in full ownership and score, not a sidepos
+                * not_color_flipped # never train optimistic policy on color-flipped rows
+                * optimistic_policy_weight_mult
             )
             loss_shortoptimistic_policy = self.loss_policy_player_samplewise(
                 policy_logits[:, 5, :],
@@ -891,13 +951,14 @@ class Metrics:
         else:
             target_qvalue_ncmove = batch["qValueTargetsNCMove"]
             target_weight_qvalues = torch.zeros_like(global_weight)
+            qvalue_global_weight = global_weight * not_color_flipped * qvalue_color_flip_scale
             loss_qvalues_winloss, loss_qvalues_score = self.loss_qvalues_samplewise(
                 policy_logits[:, 6, :],
                 policy_logits[:, 7, :],
                 target_qvalue_ncmove[:, 0, :] / 32000.0,
                 target_qvalue_ncmove[:, 1, :] / 60.0,
                 target_qvalue_ncmove[:, 2, :],
-                global_weight
+                qvalue_global_weight,
             )
             loss_qvalues_winloss = loss_qvalues_winloss.sum()
             loss_qvalues_score = loss_qvalues_score.sum()

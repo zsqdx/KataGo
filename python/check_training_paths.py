@@ -37,6 +37,7 @@ import torch
 from torch.amp import autocast
 
 from katago.train import modelconfigs
+from katago.train import model_pytorch
 from katago.train import trainloop_helpers
 from katago.train.model_pytorch import Model, TransformerAttentionBlock, TransformerFFNBlock
 from benchmark_fresh_model import load_batch, build_train_param_groups, make_optimizer, apply_config_overrides
@@ -127,6 +128,21 @@ def plain_path(raw_model):
     set_attr(raw_model, "compile_per_block_trunk", False)
     set_attr(raw_model, "packed_tokens", False)
     set_attr(raw_model, "use_flex_attention", False)
+    set_attr(model_pytorch, "FUSED_RMSNORM", False)
+    set_attr(model_pytorch, "PTX_FUSED_ROPE_ATTN", False)
+    set_attr(model_pytorch, "PTX_SWIGLU", False)
+    set_attr(model_pytorch, "_PTX_KERNELS_MOD", None)
+    set_attr(model_pytorch, "FUSED_HEAD_CONV1", False)
+    set_attr(model_pytorch, "ADDMM_RESIDUAL", False)
+    set_attr(model_pytorch, "AMP_NORMMASK", False)
+    set_attr(model_pytorch, "RMSNORM_CAST_WEIGHT", False)
+    set_attr(model_pytorch, "VARLEN_FA2", False)
+    try:
+        from katago.train import board_attention as _board_attention
+        set_attr(_board_attention, "_TMA_FWD_SETTING", "0")
+        set_attr(_board_attention, "_TMA_2PASS_SETTING", "0")
+    except ImportError:
+        pass
     for m in raw_model.modules():
         if isinstance(m, TransformerAttentionBlock):
             set_attr(m, "fused_qkv_proj", False)

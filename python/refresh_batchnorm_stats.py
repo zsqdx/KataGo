@@ -91,9 +91,10 @@ def compute_fresh_stats(model, bn_modules, make_reader, forward_fn, num_batches,
             x = args[0] if len(args) > 0 else kwargs["x"]
             mask = kwargs["mask"] if "mask" in kwargs else args[1]
             mask_sum = kwargs["mask_sum"] if "mask_sum" in kwargs else args[3]
-            xf = x.float()
-            b1 = torch.sum(xf * mask, dim=(0, 2, 3)).double()
-            b2 = torch.sum(torch.square(xf) * mask, dim=(0, 2, 3)).double()
+            xd = x.double()
+            md = mask.double()
+            b1 = torch.sum(xd * md, dim=(0, 2, 3))
+            b2 = torch.sum(torch.square(xd) * md, dim=(0, 2, 3))
             a = accum[name]
             if a["s1"] is None:
                 a["s1"], a["s2"] = b1, b2
@@ -124,8 +125,9 @@ def compute_fresh_stats(model, bn_modules, make_reader, forward_fn, num_batches,
     fresh = {}
     for name, module in bn_modules:
         a = accum[name]
-        mean = (a["s1"] / a["n"]).float()
-        var = (a["s2"] / a["n"]).float() - torch.square(mean)
+        mean64 = a["s1"] / a["n"]
+        var = (a["s2"] / a["n"] - mean64 * mean64).float()
+        mean = mean64.float()
         std = torch.sqrt(var.clamp(min=0.0) + module.epsilon)
         fresh[name + ".running_mean"] = mean
         fresh[name + ".running_std"] = std
@@ -220,7 +222,7 @@ def main(args):
     model.eval()
 
     swa_model = None
-    if "swa_model" in state_dict:
+    if state_dict.get("swa_model") is not None:
         swa_wrapper = AveragedModel(model, device=device)
         swa_wrapper.load_state_dict(load_swa_model_state_dict(state_dict))
         swa_model = swa_wrapper.module
@@ -229,6 +231,9 @@ def main(args):
         logging.info("Checkpoint has no swa_model, refreshing plain model only")
 
     models = [("plain", model)] + ([("swa", swa_model)] if swa_model is not None else [])
+    for _, m in models:
+        if m.get_norm_kind() in ("brenorm", "fixbrenorm"):
+            m.set_brenorm_params(0.0, 1.0, 0.0)
 
     bn_modules_by_model = {}
     for mlabel, m in models:

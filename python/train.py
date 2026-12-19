@@ -54,8 +54,7 @@ FLEX_ATTENTION_VALIDATION = trainloop_helpers.env_flag("KATAGO_FLEX_ATTENTION_VA
 
 # HANDLE COMMAND AND ARGS -------------------------------------------------------------------
 
-if __name__ == "__main__":
-
+def build_arg_parser():
     description = """
     Train neural net on Go positions from npz files of batches from selfplay.
     """
@@ -171,6 +170,66 @@ if __name__ == "__main__":
     optional_args.add_argument('-afterstate-s0-cooldown-samples', type=str, default=None, help='For root-cooldown mode: disable s0 once global_step_samples reaches this count (e.g. 10B)', required=False)
     optional_args.add_argument('-afterstate-so-path', type=str, default=None, help='Optional path to libkatago_afterstate.so', required=False)
 
+    optional_args.add_argument('-color-flip-mode', type=str, default='off', choices=['off', 'plane8'], help='Color-flip + flag antithetic pairing augmentation mode (default off). plane8 sets unused V7 binary plane 8 to plane 0 on flipped rows.', required=False)
+    optional_args.add_argument('-color-flip-policy-mode', type=str, default='disable', choices=['disable', 'keep_no_opt'], help='Policy target weighting on color-flipped rows: disable zeroes p0/p1 weights; keep_no_opt keeps p0/p1 while zeroing optimistic policy heads.', required=False)
+
+    return parser
+
+
+def validate_augmentation_args(afterstate_s0_mode: str, color_flip_mode: str, batch_size: int) -> None:
+    if color_flip_mode != "off" and afterstate_s0_mode != "off":
+        raise ValueError("-color-flip-mode and -afterstate-s0-mode are mutually exclusive")
+    if color_flip_mode != "off" and batch_size % 2 != 0:
+        raise ValueError(f"-color-flip-mode {color_flip_mode!r} requires even -batch-size, got {batch_size}")
+    if afterstate_s0_mode != "off" and batch_size % 2 != 0:
+        raise ValueError(f"-afterstate-s0-mode {afterstate_s0_mode!r} requires even -batch-size, got {batch_size}")
+
+
+def calc_file_batches_for_subepoch(num_rows_this_file: int, file_batch_size: int, world_size: int) -> int:
+    """Count usable per-GPU batches in a shard, matching read_npz_training_data's whole-step DDP floor."""
+    return (num_rows_this_file // (file_batch_size * world_size)) * world_size
+
+
+def step_optimizer_with_scaler(optimizer, scaler) -> bool:
+    """Step optimizer (via GradScaler if FP16 AMP is active) and return whether the optimizer stepped.
+
+    Avoids calling scaler.get_scale() per step for standard optimizers (Muon/NorMuon/Aurora/SGD)
+    where GradScaler._maybe_opt_step already checks found_inf before conditionally calling
+    optimizer.step(). Calling get_scale() after scaler.update() would otherwise force an extra
+    GPU->CPU sync after optimizer.step() every iteration.
+    """
+    if scaler is None:
+        optimizer.step()
+        return True
+    if getattr(optimizer, "_step_supports_amp_scaling", False):
+        scale_before = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        scale_after = scaler.get_scale()
+        return scale_after > 0.0 and scale_after >= scale_before
+    stepped = False
+    had_instance_step = "step" in optimizer.__dict__
+    orig_step = optimizer.step
+
+    def _tracked_step(*args, **kwargs):
+        nonlocal stepped
+        stepped = True
+        return orig_step(*args, **kwargs)
+
+    optimizer.step = _tracked_step
+    try:
+        scaler.step(optimizer)
+    finally:
+        if had_instance_step:
+            optimizer.step = orig_step
+        else:
+            optimizer.__dict__.pop("step", None)
+    scaler.update()
+    return stepped
+
+
+if __name__ == "__main__":
+    parser = build_arg_parser()
     args = vars(parser.parse_args())
 
 
@@ -470,6 +529,11 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
         so_path=args["afterstate_so_path"],
         num_threads=afterstate_s0_threads,
     )
+    color_flip_cfg = data_processing_pytorch.ColorFlipConfig(
+        mode=args["color_flip_mode"],
+        policy_mode=args["color_flip_policy_mode"],
+    )
+    validate_augmentation_args(afterstate_s0_cfg.mode, color_flip_cfg.mode, batch_size)
     soft_policy_weight_scale = args["soft_policy_weight_scale"]
     disable_optimistic_policy = args["disable_optimistic_policy"]
     meta_kata_only_soft_policy = args["meta_kata_only_soft_policy"]
@@ -672,6 +736,15 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
     # LOAD MODEL ---------------------------------------------------------------------
 
+    scaler = None
+    if use_fp16:
+        logging.info("Training in FP16! Creating scaler")
+        scaler = GradScaler("cuda")
+    elif use_bf16:
+        logging.info("Training in BF16 AMP without gradient scaling.")
+    else:
+        logging.info("Training in FP32.")
+
     def get_checkpoint_path():
         return os.path.join(traindir,"checkpoint.ckpt")
     def get_checkpoint_prev_path(i):
@@ -707,6 +780,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
             if swa_model is not None:
                 state_dict["swa_model"] = swa_model.state_dict()
+            if scaler is not None and not skip_optimizer:
+                state_dict["grad_scaler"] = scaler.state_dict()
 
             if path is not None:
                 logging.info("Saving checkpoint: " + path)
@@ -1107,6 +1182,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     optimizer = SingleDeviceMuonWithAuxAdam(get_param_groups(raw_model,train_state,running_metrics),use_normuon=use_normuon,use_aurora=use_aurora,aurora_pp_iterations=aurora_pp_iterations,aurora_pp_beta=aurora_pp_beta,ns_steps=ns_steps,use_polar_express=use_polar_express)
             else:
                 optimizer = torch.optim.SGD(get_param_groups(raw_model,train_state,running_metrics), lr=1.0, momentum=0.9)
+            restored_optimizer = False
             if "optimizer" in state_dict:
                 old_optimizer_name = train_state.get("optimizer_name","SGD")
                 if old_optimizer_name == optimizer_name:
@@ -1115,6 +1191,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                             optimizer.load_state_dict_for_checkpoint(state_dict["optimizer"])
                         else:
                             optimizer.load_state_dict(state_dict["optimizer"])
+                        restored_optimizer = True
                     except ValueError as e:
                         logging.info(f"WARNING: Failed to load optimizer state dict: {e}, dropping old optimizer state")
                     train_state["optimizer_name"] = optimizer_name
@@ -1125,6 +1202,9 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 logging.info("WARNING: Optimizer not found in state dict (e.g. a skip_optimizer save), using fresh optimizer")
                 train_state["optimizer_name"] = optimizer_name
             set_optimizer_wd_floors(optimizer, raw_model, train_state)
+            if scaler is not None and restored_optimizer and not loading_initial_checkpoint and state_dict.get("grad_scaler"):
+                scaler.load_state_dict(state_dict["grad_scaler"])
+                logging.info(f"Restored GradScaler state from checkpoint (scale={scaler.get_scale()})")
 
             return (model_config, ddp_model, raw_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics)
 
@@ -1207,6 +1287,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     logging.info(f"head_lr_factor {head_lr_factor}")
     logging.info(f"noreg_lr_factor {noreg_lr_factor}")
     logging.info(f"muon_adam_lr_factor {muon_adam_lr_factor}")
+    logging.info(f"color_flip_mode {color_flip_cfg.mode}")
+    logging.info(f"color_flip_policy_mode {color_flip_cfg.policy_mode}")
+    if color_flip_cfg.is_enabled() and raw_model.get_has_metadata_encoder():
+        raise ValueError("-color-flip-mode is not supported together with metadata_encoder")
     if use_muon:
         logging.info(f"ns_steps {ns_steps}")
         logging.info(f"use_polar_express {use_polar_express}")
@@ -1492,9 +1576,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     npz_num_rows_index_cache = {}
 
     # Load all the files we should train on during a subepoch
-    def get_files_for_subepoch():
+    def get_files_for_subepoch(raw_batch_size=None):
         assert rank == 0, "Helper ddp training processes should not call get_files_for_subepoch"
 
+        file_batch_size = batch_size if raw_batch_size is None else raw_batch_size
         num_batches_per_epoch = int(round(samples_per_epoch / batch_size))
         num_batches_per_subepoch = num_batches_per_epoch / sub_epochs
 
@@ -1512,7 +1597,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 break
             num_rows_this_file = get_npz_num_rows(filename, npz_num_rows_index_cache)
 
-            num_batches_this_file = num_rows_this_file // batch_size
+            num_batches_this_file = calc_file_batches_for_subepoch(num_rows_this_file, file_batch_size, world_size)
             if num_batches_this_file <= 0:
                 # Useless file: consume and discard it (it counts as used), then look at the next one.
                 trainingdatagenerator.pop()
@@ -1610,12 +1695,14 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     defer_metrics_sync = trainloop_helpers.get_defer_metrics_sync()
     metrics_reader = trainloop_helpers.AsyncMetricsReadback() if defer_metrics_sync else None
 
-    def account_batch_metrics(batch_metrics, batch_gnorm_cap, batch_lookahead_counter, readback):
+    def account_batch_metrics(batch_metrics, batch_gnorm_cap, batch_lookahead_counter, readback, batch_optimizer_stepped=True):
         if readback is not None:
             batch_metrics = metrics_reader.finish(readback, batch_metrics)
         else:
             batch_metrics = trainloop_helpers.detensorify_metrics(batch_metrics)
         gnorm_watcher.observe(batch_metrics, gnorm_cap=batch_gnorm_cap)
+        if not batch_optimizer_stepped:
+            return batch_metrics
         if lookahead_k is not None and lookahead_print:
             # Only accumulate metrics when lookahead is synced if lookahead_print is True
             if batch_lookahead_counter == 0:
@@ -1626,19 +1713,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             accumulate_metrics(running_metrics["sums"], running_metrics["weights"], batch_metrics, batch_size, decay=0.995, new_weight=1.0)
         return batch_metrics
 
-    scaler = None
-    if use_fp16:
-        logging.info("Training in FP16! Creating scaler")
-        scaler = GradScaler("cuda")
-    elif use_bf16:
-        logging.info("Training in BF16 AMP without gradient scaling.")
-    else:
-        logging.info("Training in FP32.")
-
     if no_compile:
         logging.info("torch.compile disabled by -no-compile flag")
     else:
-        logging.info("Using torch.compile mode=default")
+        logging.info(f"Using torch.compile mode={trainloop_helpers.get_compile_mode()}")
 
     if use_tf32_matmul:
         torch.set_float32_matmul_precision('high')
@@ -1708,11 +1786,28 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
         batch_count_this_epoch = 0
         last_train_stats_time = time.perf_counter()
         for i in range(sub_epochs):
+            subepoch_afterstate_cfg = (
+                afterstate_s0_cfg
+                if afterstate_s0_cfg.is_enabled(train_state["global_step_samples"])
+                else None
+            )
+            subepoch_color_flip_cfg = color_flip_cfg if color_flip_cfg.is_enabled() else None
+            subepoch_optimistic_policy_weight_mult = (
+                2.0
+                if (subepoch_color_flip_cfg is not None and subepoch_color_flip_cfg.policy_mode == "keep_no_opt")
+                else 1.0
+            )
+            subepoch_qvalue_color_flip_scale = 2.0 if subepoch_color_flip_cfg is not None else 1.0
+            subepoch_raw_batch_size = (
+                batch_size // 2
+                if (subepoch_afterstate_cfg is not None or subepoch_color_flip_cfg is not None)
+                else batch_size
+            )
 
             if rank == 0:
                 if i != 0:
                     maybe_reload_training_data()
-                train_files_to_use = get_files_for_subepoch()
+                train_files_to_use = get_files_for_subepoch(subepoch_raw_batch_size)
                 while train_files_to_use is None or len(train_files_to_use) <= 0:
                     if quit_if_no_data:
                         logging.info("Not enough data files to fill a subepoch! Quitting.")
@@ -1720,7 +1815,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     logging.info("Not enough data files to fill a subepoch! Waiting 5m before retrying.")
                     time.sleep(300)
                     maybe_reload_training_data()
-                    train_files_to_use = get_files_for_subepoch()
+                    train_files_to_use = get_files_for_subepoch(subepoch_raw_batch_size)
 
                 safe_barrier(barrier,rank)
                 for wpipe in writepipes:
@@ -1739,16 +1834,16 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             logging.info("Currently up to data row " + str(train_state["total_num_data_rows"]))
             lookahead_counter = 0
             pending_metrics = None
-            subepoch_afterstate_cfg = (
-                afterstate_s0_cfg
-                if afterstate_s0_cfg.is_enabled(train_state["global_step_samples"])
-                else None
-            )
             if afterstate_s0_cfg.mode != "off":
                 logging.info(
                     f"Afterstate s0 active={subepoch_afterstate_cfg is not None} "
                     f"(mode={afterstate_s0_cfg.mode}, prob={afterstate_s0_cfg.prob}, "
                     f"weight={afterstate_s0_cfg.weight}, threads={afterstate_s0_cfg.num_threads})"
+                )
+            if subepoch_color_flip_cfg is not None:
+                logging.info(
+                    f"Color-flip active (mode={subepoch_color_flip_cfg.mode}, "
+                    f"policy_mode={subepoch_color_flip_cfg.policy_mode}, raw_batch_size={subepoch_raw_batch_size})"
                 )
             for batch in trainloop_helpers.prefetch_batches(data_processing_pytorch.read_npz_training_data(
                 train_files_to_use,
@@ -1762,6 +1857,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 model_config=model_config,
                 prefetch_depth=data_prefetch_depth,
                 afterstate_s0_config=subepoch_afterstate_cfg,
+                color_flip_config=subepoch_color_flip_cfg,
             )):
                 optimizer.zero_grad(set_to_none=True)
                 extra_outputs = None
@@ -1814,6 +1910,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     main_loss_scale=main_loss_scale,
                     intermediate_loss_scale=intermediate_loss_scale,
                     include_model_norms=not model_norms_only_at_print,
+                    optimistic_policy_weight_mult=subepoch_optimistic_policy_weight_mult,
+                    qvalue_color_flip_scale=subepoch_qvalue_color_flip_scale,
                 )
                 if model_norms_only_at_print and is_print_batch:
                     metrics.update(metrics_obj.get_model_norm_metrics(raw_model))
@@ -1888,31 +1986,31 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     else None
                 )
 
-                if scaler is not None:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
+                optimizer_stepped = step_optimizer_with_scaler(optimizer, scaler)
 
                 # Empirical step vector length (overall and per parameter group)
-                step_norm_tracker.record(ddp_model, metrics)
+                if optimizer_stepped:
+                    step_norm_tracker.record(ddp_model, metrics)
+                else:
+                    step_norm_tracker.discard()
 
                 del model_outputs, postprocessed, loss
 
                 batch_count_this_epoch += 1
-                train_state["train_steps_since_last_reload"] += batch_size * world_size
-                train_state["global_step_samples"] += batch_size * world_size
+                if optimizer_stepped:
+                    train_state["train_steps_since_last_reload"] += batch_size * world_size
+                    train_state["global_step_samples"] += batch_size * world_size
 
                 if metrics_readback is not None:
                     if pending_metrics is not None:
                         account_batch_metrics(*pending_metrics)
-                    pending_metrics = (metrics, gnorm_cap, lookahead_counter, metrics_readback)
+                    pending_metrics = (metrics, gnorm_cap, lookahead_counter, metrics_readback, optimizer_stepped)
                     metrics = None
                 else:
                     if pending_metrics is not None:
                         account_batch_metrics(*pending_metrics)
                         pending_metrics = None
-                    metrics = account_batch_metrics(metrics, gnorm_cap, lookahead_counter, None)
+                    metrics = account_batch_metrics(metrics, gnorm_cap, lookahead_counter, None, optimizer_stepped)
 
 
                 if batch_count_this_epoch % print_train_loss_every_batches == 0:
@@ -1926,11 +2024,12 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                             running_metrics["sums"], running_metrics["weights"], metrics,
                             [key for key in metrics if key.startswith("norm_") and key.endswith("_batch")],
                         )
-                    if step_norm_tracker.only_at_print:
-                        trainloop_helpers.set_snapshot_metrics(
-                            running_metrics["sums"], running_metrics["weights"], metrics,
-                            [key for key in metrics if key.startswith("step_norm_") and key.endswith("_batch")],
-                        )
+                    if optimizer_stepped and step_norm_tracker.only_at_print:
+                        step_norm_keys = [key for key in metrics if key.startswith("step_norm_") and key.endswith("_batch")]
+                        if step_norm_keys:
+                            trainloop_helpers.set_snapshot_metrics(
+                                running_metrics["sums"], running_metrics["weights"], metrics, step_norm_keys,
+                            )
 
                     # Fraction of output channels that are dead or held at the weight decay floor
                     floor_norms_by_param = optimizer.weight_decay_floor_norms if use_muon else {}
@@ -1989,8 +2088,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     maybe_update_brenorm_params()
 
                 # Perform lookahead
-                in_between_lookaheads = False
-                if lookahead_k is not None:
+                in_between_lookaheads = (lookahead_k is not None and lookahead_counter > 0)
+                if lookahead_k is not None and optimizer_stepped:
                     lookahead_counter += 1
                     if lookahead_counter >= lookahead_k:
                         trainloop_helpers.lookahead_sync_(lookahead_params, lookahead_slow_params, lookahead_alpha)
@@ -2000,7 +2099,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                         in_between_lookaheads = True
 
                 # Perform SWA
-                if swa_model is not None and swa_scale is not None:
+                if optimizer_stepped and swa_model is not None and swa_scale is not None:
                     train_state["swa_sample_accum"] += batch_size * world_size
                     # Only snap SWA when lookahead slow params are in sync.
                     if train_state["swa_sample_accum"] >= swa_period_samples and not in_between_lookaheads:

@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import ast
 import contextlib
+from dataclasses import dataclass
 import logging
 import os
 import struct
 import zipfile
+from typing import Optional
 
 import numpy as np
 from collections import deque
@@ -37,8 +41,12 @@ def _fast_load_npz_selected(npz_file: str, keys: set[str]) -> dict[str, np.ndarr
                         fn_len, ex_len = struct.unpack("<HH", raw_f.read(4))
                         raw_f.seek(info.header_offset + 30 + fn_len + ex_len)
                         raw = _isal_zlib.decompress(raw_f.read(info.compress_size), -15)
+                        if len(raw) != info.file_size or (_isal_zlib.crc32(raw) & 0xFFFFFFFF) != info.CRC:
+                            return None
                     elif info.compress_type == zipfile.ZIP_STORED:
                         raw = zf.read(info)
+                        if len(raw) != info.file_size:
+                            return None
                     else:
                         return None
                     if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
@@ -48,10 +56,14 @@ def _fast_load_npz_selected(npz_file: str, keys: set[str]) -> dict[str, np.ndarr
                         hlen = struct.unpack_from("<H", raw, 8)[0]
                         off = 10 + hlen
                         hdr = raw[10:off].decode("latin1")
-                    elif ver in (2, 3):
+                    elif ver == 2:
                         hlen = struct.unpack_from("<I", raw, 8)[0]
                         off = 12 + hlen
                         hdr = raw[12:off].decode("latin1")
+                    elif ver == 3:
+                        hlen = struct.unpack_from("<I", raw, 8)[0]
+                        off = 12 + hlen
+                        hdr = raw[12:off].decode("utf-8")
                     else:
                         return None
                     d = ast.literal_eval(hdr)
@@ -79,6 +91,125 @@ def pad_global_targets_nc(globalTargetsNC: np.ndarray) -> np.ndarray:
     padded[:, :num_channels] = globalTargetsNC
     return padded
 
+@dataclass(frozen=True)
+class ColorFlipConfig:
+    mode: str = "off"                # "off" | "plane8"
+    policy_mode: str = "disable"     # "disable" | "keep_no_opt"
+
+    def __post_init__(self):
+        if self.mode not in ("off", "plane8"):
+            raise ValueError(f"Unsupported color_flip mode: {self.mode!r}")
+        if self.policy_mode not in ("disable", "keep_no_opt"):
+            raise ValueError(f"Unsupported color_flip policy_mode: {self.policy_mode!r}")
+
+    def is_enabled(self) -> bool:
+        return self.mode != "off"
+
+
+# V7 Color-Flip + Flag (plane 8) constants:
+# binaryInputNCHW: swap 1<->2 (stones), 18<->19 (pass-alive area), 20<->21 (second encore),
+#                  and set plane 8 = plane 0 (on-board mask, 0 off-board).
+_COLOR_FLIP_BIN_PERM = (
+    0, 2, 1, 3, 4, 5, 6, 7, 0,
+    9, 10, 11, 12, 13, 14, 15, 16, 17,
+    19, 18, 21, 20,
+)
+# globalInputNC: negate 5 (selfKomi/20), 16 (0.5*PDA), 18 (komi parity wave).
+_COLOR_FLIP_GLOB_NEG_IDX = (5, 16, 18)
+# globalTargetsNC: swap win<->loss pairs and negate score/lead channels.
+_COLOR_FLIP_GTGT_SWAP_PAIRS = ((0, 1), (4, 5), (8, 9), (12, 13), (16, 17))
+_COLOR_FLIP_GTGT_NEG_IDX = (3, 7, 11, 15, 19, 20, 21, 47, 57, 58, 61)
+
+
+def _build_color_flip_tensors(
+    config: ColorFlipConfig, device
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+    bin_perm = torch.tensor(_COLOR_FLIP_BIN_PERM, dtype=torch.long, device=device)
+    glob_mult = torch.ones(19, dtype=torch.float32, device=device)
+    for idx in _COLOR_FLIP_GLOB_NEG_IDX:
+        glob_mult[idx] = -1.0
+    gtgt_perm_list = list(range(GLOBAL_TARGETS_NC_CHANNELS))
+    for a, b in _COLOR_FLIP_GTGT_SWAP_PAIRS:
+        gtgt_perm_list[a], gtgt_perm_list[b] = b, a
+    gtgt_perm = torch.tensor(gtgt_perm_list, dtype=torch.long, device=device)
+    gtgt_flip_mult = torch.ones(GLOBAL_TARGETS_NC_CHANNELS, dtype=torch.float32, device=device)
+    for idx in _COLOR_FLIP_GTGT_NEG_IDX:
+        gtgt_flip_mult[idx] = -1.0
+    gtgt_orig_mult: Optional[torch.Tensor] = None
+    if config.policy_mode == "disable":
+        # Preserve exact 1.0x Value:Policy loss ratio, policy gradient scale, optimistic policy
+        # weights, and logged p0loss/p1loss/pacc1/ptentr when policy is disabled on the flipped half.
+        gtgt_orig_mult = torch.ones(GLOBAL_TARGETS_NC_CHANNELS, dtype=torch.float32, device=device)
+        gtgt_orig_mult[26] = 2.0
+        gtgt_orig_mult[28] = 2.0
+        gtgt_flip_mult[26] = 0.0
+        gtgt_flip_mult[28] = 0.0
+    return bin_perm, glob_mult, gtgt_orig_mult, gtgt_perm, gtgt_flip_mult
+
+
+def _interleave_pairs(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.stack((a, b), dim=1).reshape(a.shape[0] * 2, *a.shape[1:])
+
+
+def apply_color_flip_batch(
+    binary_nchw: torch.Tensor,
+    global_nc: torch.Tensor,
+    policy_ncmove: torch.Tensor,
+    global_targets_nc: torch.Tensor,
+    score_distr_n: torch.Tensor,
+    value_targets_nchw: torch.Tensor,
+    qvalue_ncmove: Optional[torch.Tensor],
+    config: ColorFlipConfig,
+    color_flip_tensors: Optional[
+        tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]
+    ] = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+]:
+    """Emit exact interleaved pairs (s_i, flip(s_i)) on the tensors' device.
+
+    Runs after unpackbits, apply_history_matrices, and apply_symmetry so each pair shares the exact
+    same symmetry and history-dropout mask. Sets unused V7 binary plane 8 to plane 0 (on-board mask,
+    0 off-board) on flipped rows, keeping v17 export 100% compatible (plane 8 is always 0 at inference).
+    """
+    assert config.mode == "plane8", f"Expected color_flip mode='plane8', got {config.mode!r}"
+    assert binary_nchw.shape[1] == 22, f"Expected 22 binary features, got {binary_nchw.shape[1]}"
+    assert global_nc.shape[1] == 19, f"Expected 19 global features, got {global_nc.shape[1]}"
+    assert global_targets_nc.shape[1] == GLOBAL_TARGETS_NC_CHANNELS, (
+        f"Expected {GLOBAL_TARGETS_NC_CHANNELS} global targets, got {global_targets_nc.shape[1]}"
+    )
+
+    if color_flip_tensors is None:
+        color_flip_tensors = _build_color_flip_tensors(config, binary_nchw.device)
+    bin_perm, glob_mult, gtgt_orig_mult, gtgt_perm, gtgt_flip_mult = color_flip_tensors
+
+    bin_flip = binary_nchw.index_select(1, bin_perm)
+    glob_flip = global_nc * glob_mult
+    # Out-of-place multiply so the caller's global_targets_nc tensor is never mutated in place.
+    gtgt_orig = global_targets_nc * gtgt_orig_mult if gtgt_orig_mult is not None else global_targets_nc
+    gtgt_flip = global_targets_nc.index_select(1, gtgt_perm) * gtgt_flip_mult
+    score_distr_flip = torch.flip(score_distr_n, dims=[1])
+    value_targets_flip = -value_targets_nchw
+
+    out_bin = _interleave_pairs(binary_nchw, bin_flip)
+    out_glob = _interleave_pairs(global_nc, glob_flip)
+    out_pol = _interleave_pairs(policy_ncmove, policy_ncmove)
+    out_gtgt = _interleave_pairs(gtgt_orig, gtgt_flip)
+    out_sd = _interleave_pairs(score_distr_n, score_distr_flip)
+    out_val = _interleave_pairs(value_targets_nchw, value_targets_flip)
+    if qvalue_ncmove is not None:
+        out_q = _interleave_pairs(qvalue_ncmove, torch.zeros_like(qvalue_ncmove))
+    else:
+        out_q = None
+    return out_bin, out_glob, out_pol, out_gtgt, out_sd, out_val, out_q
+
+
 def read_npz_training_data(
     npz_files,
     batch_size: int,
@@ -91,8 +222,24 @@ def read_npz_training_data(
     model_config: modelconfigs.ModelConfig,
     prefetch_depth: int = 1,
     afterstate_s0_config=None,
+    color_flip_config: Optional[ColorFlipConfig] = None,
 ):
+    num_bin_features = modelconfigs.get_num_bin_input_features(model_config)
+    num_global_features = modelconfigs.get_num_global_input_features(model_config)
+
+    use_color_flip = color_flip_config is not None and color_flip_config.is_enabled()
+    if use_color_flip:
+        assert afterstate_s0_config is None, "color_flip_config and afterstate_s0_config are mutually exclusive"
+        assert not include_meta, "color_flip_config is not supported together with metadata_encoder"
+        assert batch_size % 2 == 0, f"color_flip_config requires even batch_size, got {batch_size}"
+        assert num_bin_features == 22, f"color_flip_config requires 22 binary features, got {num_bin_features}"
+        assert num_global_features == 19, f"color_flip_config requires 19 global features, got {num_global_features}"
+
+    if not npz_files:
+        return
+
     rand = np.random.default_rng(seed=list(os.urandom(12)))
+    from . import perf_config
     from .trainloop_helpers import is_async_prefetch_worker
     use_async_stream = is_async_prefetch_worker() and torch.device(device).type == "cuda"
     prefetch_stream = torch.cuda.Stream(device=device) if use_async_stream else None
@@ -126,14 +273,9 @@ def read_npz_training_data(
 
     precompute_packed_tokens = (
         torch.device(device).type == "cuda"
-        and os.environ.get("KATAGO_PACKED_TOKENS", "1") != "0"
+        and perf_config.get_setting("KATAGO_PACKED_TOKENS") != "0"
     )
     seq_len_full = pos_len * pos_len
-
-    num_bin_features = modelconfigs.get_num_bin_input_features(model_config)
-    num_global_features = modelconfigs.get_num_global_input_features(model_config)
-    with (torch.cuda.stream(prefetch_stream) if use_async_stream else contextlib.nullcontext()):
-        (h_base,h_builder) = build_history_matrices(model_config, device)
 
     # Version 16 always predicts q values; version 17+ does so only when configured.
     include_qvalues = model_config["version"] == 16 or (
@@ -143,11 +285,6 @@ def read_npz_training_data(
     use_gpu_unpackbits = (
         torch.device(device).type == "cuda"
         and os.environ.get("KATAGO_GPU_UNPACKBITS", "1") != "0"
-    )
-    gpu_bit_shifts = (
-        torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8, device=device)
-        if use_gpu_unpackbits
-        else None
     )
 
     def load_npz_file(npz_file):
@@ -173,7 +310,7 @@ def read_npz_training_data(
         if fast_npz is None and _isal_zlib is None and os.environ.get("KATAGO_FAST_ISAL_NPZ", "1") != "0":
             logging.warning("KATAGO_FAST_ISAL_NPZ is enabled but python-isal is not installed; falling back to slow stdlib np.load")
         with (contextlib.nullcontext(fast_npz) if fast_npz is not None else np.load(npz_file)) as npz:
-            raw_batch_size = batch_size // 2 if afterstate_s0_config is not None else batch_size
+            raw_batch_size = batch_size // 2 if (afterstate_s0_config is not None or use_color_flip) else batch_size
             num_samples = npz["globalInputNC"].shape[0]
             num_whole_steps = num_samples // (raw_batch_size * world_size)
             used = num_whole_steps * world_size * raw_batch_size
@@ -258,9 +395,6 @@ def read_npz_training_data(
         assert globalInputNC.shape[1] == num_global_features
         return (npz_file, binaryInputNCHW, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove)
 
-    if not npz_files:
-        return
-
     # Prefetch up to prefetch_depth files *ahead* of the one currently being
     # consumed, so the GPU does not stall at a file boundary waiting on disk +
     # decompress + unpackbits for the next shard.
@@ -269,6 +403,18 @@ def read_npz_training_data(
     # (times world_size, since every rank loads each file).
     prefetch_depth = max(1, prefetch_depth)
     try:
+        with (torch.cuda.stream(prefetch_stream) if use_async_stream else contextlib.nullcontext()):
+            (h_base, h_builder) = build_history_matrices(model_config, device)
+            gpu_bit_shifts = (
+                torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8, device=device)
+                if use_gpu_unpackbits
+                else None
+            )
+            color_flip_tensors = (
+                _build_color_flip_tensors(color_flip_config, device)
+                if use_color_flip
+                else None
+            )
         with ThreadPoolExecutor(max_workers=prefetch_depth) as executor:
             # Keep a queue of in-flight loads: the head is the file being consumed,
             # and up to prefetch_depth more are loading/loaded behind it.
@@ -282,9 +428,10 @@ def read_npz_training_data(
                 future = pending.popleft()
                 (npz_file, binaryInputNCHW, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove) = future.result()
 
-                # The arrays already hold only this rank's rows (selected in load_npz_file),
-                # so the first dim is num_whole_steps * batch_size.
-                num_whole_steps = binaryInputNCHW.shape[0] // batch_size
+                # The arrays already hold only this rank's rows (selected in load_npz_file).
+                # For color_flip, each raw batch of batch_size // 2 is doubled on device into batch_size.
+                step_read_batch_size = batch_size // 2 if use_color_flip else batch_size
+                num_whole_steps = binaryInputNCHW.shape[0] // step_read_batch_size
 
                 logging.info(f"Beginning {npz_file} with {num_whole_steps * world_size} usable batches, my rank is {rank}")
 
@@ -295,8 +442,8 @@ def read_npz_training_data(
                     next_index += 1
 
                 for n in range(num_whole_steps):
-                    start = n * batch_size
-                    end = start + batch_size
+                    start = n * step_read_batch_size
+                    end = start + step_read_batch_size
 
                     symm = int(rand.integers(0, 8)) if randomize_symmetries else 0
                     packed_index_np = None
@@ -305,9 +452,11 @@ def read_npz_training_data(
                         if use_gpu_unpackbits:
                             mask_nhw = np.unpackbits(
                                 binaryInputNCHW[start:end, 0, :], axis=1
-                            )[:, :seq_len_full].reshape(batch_size, pos_len, pos_len)
+                            )[:, :seq_len_full].reshape(step_read_batch_size, pos_len, pos_len)
                         else:
                             mask_nhw = binaryInputNCHW[start:end, 0] > 0.5
+                        if use_color_flip:
+                            mask_nhw = np.repeat(mask_nhw, 2, axis=0)
                         packed_index_np, cu_seqlens_np = _compute_packed_layout_np(mask_nhw, symm)
 
                     slot_dict = None
@@ -358,15 +507,40 @@ def read_npz_training_data(
                             if include_qvalues:
                                 batch_qValueTargetsNCMove = apply_symmetry_policy(batch_qValueTargetsNCMove, symm, pos_len)
 
+                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.to(torch.float32)
+                        batch_scoreDistrN = batch_scoreDistrN.to(torch.float32)
+                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.to(torch.float32)
+
+                        if use_color_flip:
+                            (
+                                batch_binaryInputNCHW,
+                                batch_globalInputNC,
+                                batch_policyTargetsNCMove,
+                                batch_globalTargetsNC,
+                                batch_scoreDistrN,
+                                batch_valueTargetsNCHW,
+                                batch_qValueTargetsNCMove,
+                            ) = apply_color_flip_batch(
+                                batch_binaryInputNCHW,
+                                batch_globalInputNC,
+                                batch_policyTargetsNCMove,
+                                batch_globalTargetsNC,
+                                batch_scoreDistrN,
+                                batch_valueTargetsNCHW,
+                                batch_qValueTargetsNCMove if include_qvalues else None,
+                                color_flip_config,
+                                color_flip_tensors=color_flip_tensors,
+                            )
+
                         if precompute_packed_tokens:
                             batch_packedPos = torch.stack(
                                 [batch_packedIndex % seq_len_full, batch_packedIndex // seq_len_full]
                             ).to(torch.int32)
 
                         batch_binaryInputNCHW = batch_binaryInputNCHW.contiguous()
-                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.to(torch.float32, memory_format=torch.contiguous_format)
-                        batch_scoreDistrN = batch_scoreDistrN.to(torch.float32, memory_format=torch.contiguous_format)
-                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.to(torch.float32, memory_format=torch.contiguous_format)
+                        batch_policyTargetsNCMove = batch_policyTargetsNCMove.contiguous()
+                        batch_scoreDistrN = batch_scoreDistrN.contiguous()
+                        batch_valueTargetsNCHW = batch_valueTargetsNCHW.contiguous()
                         if include_qvalues:
                             batch_qValueTargetsNCMove = batch_qValueTargetsNCMove.contiguous()
                         ready_ev = prefetch_stream.record_event() if use_async_stream else None
@@ -392,6 +566,8 @@ def read_npz_training_data(
 
                     yield batch
     finally:
+        if prefetch_stream is not None:
+            prefetch_stream.synchronize()
         if slot_h2d_events is not None:
             for ev in slot_h2d_events:
                 if ev is not None:

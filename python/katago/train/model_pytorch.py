@@ -52,10 +52,10 @@ FUSED_ROPE_PENALTY_NORMS = env_flag("KATAGO_FUSED_ROPE_PENALTY_NORMS", default=T
 # - KATAGO_VARLEN_FA2: use PyTorch native FlashAttention-2 varlen_attn in THD layout with zero-transpose fused_rope.
 # - KATAGO_RMSNORM_CAST_WEIGHT: cast RMSNorm fp32 weight to input autocast dtype to hit fused CUDA RMSNorm.
 # - KATAGO_ADDMM_RESIDUAL: fuse inner transformer residual adds into out_proj / ffn_linear2 via torch.addmm.
-FUSED_RMSNORM = env_flag("KATAGO_FUSED_RMSNORM", default=True)
-PTX_KERNELS = env_flag("KATAGO_PTX_KERNELS", default=True)
+FUSED_RMSNORM = env_flag("KATAGO_FUSED_RMSNORM", default=False)
+PTX_KERNELS = env_flag("KATAGO_PTX_KERNELS", default=False)
 PTX_SWIGLU = env_flag("KATAGO_PTX_SWIGLU", default=False)
-PTX_FUSED_ROPE_ATTN = env_flag("KATAGO_PTX_FUSED_ROPE_ATTN", default=True)
+PTX_FUSED_ROPE_ATTN = env_flag("KATAGO_PTX_FUSED_ROPE_ATTN", default=False)
 VARLEN_FA2 = env_flag("KATAGO_VARLEN_FA2", default=False)
 RMSNORM_CAST_WEIGHT = env_flag("KATAGO_RMSNORM_CAST_WEIGHT", default=False)
 ADDMM_RESIDUAL = env_flag("KATAGO_ADDMM_RESIDUAL", default=False)
@@ -88,7 +88,12 @@ def _rms_norm_amp(norm_mod: torch.nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
                 return ptx.rmsnorm(x, norm_mod.weight, float(eps))
         from .fused_rmsnorm import fused_rmsnorm_fwd
         return fused_rmsnorm_fwd(x, norm_mod.weight, float(eps))
-    if RMSNORM_CAST_WEIGHT and norm_mod.weight is not None and x.dtype != norm_mod.weight.dtype:
+    if (
+        RMSNORM_CAST_WEIGHT
+        and norm_mod.weight is not None
+        and x.dtype != torch.float16
+        and x.dtype != norm_mod.weight.dtype
+    ):
         return torch.nn.functional.rms_norm(x, norm_mod.normalized_shape, norm_mod.weight.to(x.dtype), norm_mod.eps)
     return norm_mod(x)
 
@@ -323,29 +328,30 @@ class RMSNormMask(torch.nn.Module):
 
         Returns: NCHW
         """
+        x_fp32 = x.float()
+        x_masked = torch.where(mask > 0.5, x_fp32, 0.0)
         if not self.spatial:
             # NCHW -> NHWC for RMSNorm across channels, then back
-            out = x.permute(0, 2, 3, 1)
+            out = x_masked.permute(0, 2, 3, 1)
             out = self.norm(out)
             out = out.permute(0, 3, 1, 2)
             return (out + self.beta.view(1, -1, 1, 1)) * mask
         else:
             if self.cgroup_size is not None:
                 # Group-wise spatial RMS: normalize within each group of channels across group_channels x H x W
-                N, C, H, W = x.shape
-                x_grouped = x.view(N, self.num_groups, self.cgroup_size, H, W)
-                mask_grouped = mask.view(N, 1, 1, H, W)
+                N, C, H, W = x_masked.shape
+                x_grouped = x_masked.view(N, self.num_groups, self.cgroup_size, H, W)
                 # mean of x^2 over group channels and masked spatial positions
-                mean_sq = torch.sum(x_grouped * x_grouped * mask_grouped, dim=(2, 3, 4), keepdim=True) / (self.cgroup_size * mask_sum_hw.unsqueeze(2) + self.eps)
+                mean_sq = torch.sum(x_grouped * x_grouped, dim=(2, 3, 4), keepdim=True) / (self.cgroup_size * mask_sum_hw.unsqueeze(2) + self.eps)
                 rms = torch.sqrt(mean_sq + self.eps)
                 out = x_grouped / rms
                 out = out.view(N, C, H, W)
             else:
                 # RMS across C,H,W for masked positions only, one scalar per sample
                 # mean of x^2 over C and masked spatial positions
-                mean_sq = torch.sum(x * x * mask, dim=(1, 2, 3), keepdim=True) / (self.c_in * mask_sum_hw + self.eps)
+                mean_sq = torch.sum(x_masked * x_masked, dim=(1, 2, 3), keepdim=True) / (self.c_in * mask_sum_hw + self.eps)
                 rms = torch.sqrt(mean_sq + self.eps)
-                out = x / rms
+                out = x_masked / rms
             return (out * self.gamma.view(1, -1, 1, 1) + self.beta.view(1, -1, 1, 1)) * mask
 
 
@@ -469,6 +475,7 @@ class NormMask(torch.nn.Module):
         dclippage.append(self.renorm_dclippage.cpu().item())
 
     def _compute_bnorm_values(self, x, mask, mask_sum: float):
+        x = x.float()
         # This is the mean, computed only over exactly the areas of the mask, weighting each spot equally,
         # even across different elements in the batch that might have different board sizes.
         mean = torch.sum(x * mask, dim=(0,2,3),keepdim=True) / mask_sum
@@ -491,16 +498,16 @@ class NormMask(torch.nn.Module):
 
         keep_amp_dtype = (
             AMP_NORMMASK
-            and x.dtype in (torch.float16, torch.bfloat16)
-            and (
-                self.norm_kind in ("fixup", "fixscale")
-                or (self.norm_kind == "fixscaleonenorm" and not self.is_last_batchnorm)
-            )
+            and x.dtype == torch.bfloat16
+            and not self.is_last_batchnorm
+            and self.norm_kind in ("fixup", "fixscale", "fixscaleonenorm")
         )
         if keep_amp_dtype:
             beta = beta.to(x.dtype)
             if gamma is not None:
                 gamma = gamma.to(x.dtype)
+        elif x.dtype != torch.float32:
+            x = x.float()
 
         if self.scale is not None:
             if gamma is not None:
@@ -544,8 +551,11 @@ class NormMask(torch.nn.Module):
                 detached_mean = mean.view(self.c_in).detach()
                 detached_std = std.view(self.c_in).detach()
                 with torch.no_grad():
-                    self.running_mean += self.running_avg_momentum * (detached_mean - self.running_mean)
-                    self.running_std += self.running_avg_momentum * (detached_std - self.running_std)
+                    valid_stats = torch.isfinite(detached_mean) & torch.isfinite(detached_std)
+                    new_running_mean = self.running_mean + self.running_avg_momentum * (detached_mean - self.running_mean)
+                    new_running_std = self.running_std + self.running_avg_momentum * (detached_std - self.running_std)
+                    self.running_mean.copy_(torch.where(valid_stats, new_running_mean, self.running_mean))
+                    self.running_std.copy_(torch.where(valid_stats, new_running_std, self.running_std))
 
                 return self.apply_gamma_beta_scale_mask(zeromean_x / std, mask)
             else:
@@ -559,22 +569,31 @@ class NormMask(torch.nn.Module):
                 detached_mean = mean.view(self.c_in).detach()
                 detached_std = std.view(self.c_in).detach()
                 with torch.no_grad():
+                    valid_stats = torch.isfinite(detached_mean) & torch.isfinite(detached_std)
                     unclipped_r = detached_std / self.renorm_running_std
                     unclipped_d = (detached_mean - self.renorm_running_mean) / self.renorm_running_std
                     r = unclipped_r.clamp(1.0 / self.rmax, self.rmax)
                     d = unclipped_d.clamp(-self.dmax, self.dmax)
 
-                    self.renorm_running_mean += self.renorm_avg_momentum * (detached_mean - self.renorm_running_mean)
-                    self.renorm_running_std += self.renorm_avg_momentum * (detached_std - self.renorm_running_std)
-                    self.running_mean += self.running_avg_momentum * (detached_mean - self.running_mean)
-                    self.running_std += self.running_avg_momentum * (detached_std - self.running_std)
+                    new_renorm_mean = self.renorm_running_mean + self.renorm_avg_momentum * (detached_mean - self.renorm_running_mean)
+                    new_renorm_std = self.renorm_running_std + self.renorm_avg_momentum * (detached_std - self.renorm_running_std)
+                    new_running_mean = self.running_mean + self.running_avg_momentum * (detached_mean - self.running_mean)
+                    new_running_std = self.running_std + self.running_avg_momentum * (detached_std - self.running_std)
+                    self.renorm_running_mean.copy_(torch.where(valid_stats, new_renorm_mean, self.renorm_running_mean))
+                    self.renorm_running_std.copy_(torch.where(valid_stats, new_renorm_std, self.renorm_running_std))
+                    self.running_mean.copy_(torch.where(valid_stats, new_running_mean, self.running_mean))
+                    self.running_std.copy_(torch.where(valid_stats, new_running_std, self.running_std))
 
+                    all_valid = valid_stats.all()
                     upper_rclippage = torch.mean(torch.nn.functional.relu(torch.log(unclipped_r / r)))
                     lower_rclippage = torch.mean(torch.nn.functional.relu(-torch.log(unclipped_r / r)))
                     dclippage = torch.mean(torch.abs(unclipped_d - d))
-                    self.renorm_upper_rclippage += 0.01 * (upper_rclippage - self.renorm_upper_rclippage)
-                    self.renorm_lower_rclippage += 0.01 * (lower_rclippage - self.renorm_lower_rclippage)
-                    self.renorm_dclippage += 0.01 * (dclippage - self.renorm_dclippage)
+                    new_upper = self.renorm_upper_rclippage + 0.01 * (upper_rclippage - self.renorm_upper_rclippage)
+                    new_lower = self.renorm_lower_rclippage + 0.01 * (lower_rclippage - self.renorm_lower_rclippage)
+                    new_dclip = self.renorm_dclippage + 0.01 * (dclippage - self.renorm_dclippage)
+                    self.renorm_upper_rclippage.copy_(torch.where(all_valid & torch.isfinite(new_upper), new_upper, self.renorm_upper_rclippage))
+                    self.renorm_lower_rclippage.copy_(torch.where(all_valid & torch.isfinite(new_lower), new_lower, self.renorm_lower_rclippage))
+                    self.renorm_dclippage.copy_(torch.where(all_valid & torch.isfinite(new_dclip), new_dclip, self.renorm_dclippage))
 
                 if self.rmax > 1.00000001 or self.dmax > 0.00000001:
                     return self.apply_gamma_beta_scale_mask(zeromean_x / std * r.detach().view(1,self.c_in,1,1) + d.detach().view(1,self.c_in,1,1), mask)
@@ -2232,7 +2251,7 @@ class NestedBottleneckTransformerBlock(torch.nn.Module):
                 out = out + res
         else:
             for block in self.blockstack:
-                if ADDMM_RESIDUAL and extra_outputs is None and isinstance(block, (TransformerAttentionBlock, TransformerFFNBlock)):
+                if ADDMM_RESIDUAL and out.dim() == 3 and extra_outputs is None and isinstance(block, (TransformerAttentionBlock, TransformerFFNBlock)):
                     out = block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=None, block_shared_data=block_shared_data, residual_out=out)
                 else:
                     out = out + block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=extra_outputs, block_shared_data=block_shared_data)
@@ -3331,7 +3350,7 @@ class ValueHead(torch.nn.Module):
         outsv2 = (
             self.linear_s2(outpooled).view(batch_size,1,self.c_sv2) +
             self.linear_s2off(self.score_belief_offset_bias_vector.view(1,self.scorebelief_len,1)) +
-            self.linear_s2par((self.score_belief_parity_vector.view(1,self.scorebelief_len) * input_global[:,-1:]).view(batch_size,self.scorebelief_len,1))
+            self.linear_s2par((self.score_belief_parity_vector.view(1,self.scorebelief_len) * input_global[:,18:19]).view(batch_size,self.scorebelief_len,1))
         ) # N,scorebelief_len,c_sv2
 
         outsv2 = self.act2(outsv2)

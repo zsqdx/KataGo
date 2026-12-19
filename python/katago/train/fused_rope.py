@@ -309,6 +309,8 @@ def _fwd_impl(qkv, freqs, pos_len, num_heads, head_dim, v_head_dim, norm_batch, 
     k_out = torch.empty_like(q_out)
     v_out = torch.empty((batch_size, num_heads, seq_len, v_head_dim), dtype=qkv.dtype, device=qkv.device)
     qn2, kn2 = _empty_norms(qkv, norm_batch, num_heads, seq_len, pos_len, pos)
+    if seq_len == 0 or batch_size == 0:
+        return q_out, k_out, v_out, qn2, kn2
     cfg = _FWD_CONFIG
     grid = (num_heads, triton.cdiv(seq_len, cfg["BLOCK_S"]), batch_size)
     _rope_qkv_fwd_kernel[grid](
@@ -350,6 +352,8 @@ def _bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, pos_len, num_heads, head_dim, 
     num_s_blocks = triton.cdiv(seq_len, cfg["BLOCK_S"])
     num_b_chunks = triton.cdiv(batch_size, cfg["BLOCK_B"])
     grad_qkv = torch.empty_like(qkv)
+    if seq_len == 0 or batch_size == 0:
+        return grad_qkv, torch.zeros_like(freqs)
     partials = torch.empty(
         (num_b_chunks * num_s_blocks, num_heads, head_dim // 2, 2), dtype=torch.float32, device=qkv.device
     )
@@ -671,6 +675,10 @@ def _qkn_fwd_impl(
         k_out = torch.empty_like(q_out)
         v_out = torch.empty((batch_size, num_heads, seq_len, v_head_dim), dtype=qkv.dtype, device=qkv.device)
     qn2, kn2 = _empty_norms(qkv, norm_batch, num_heads, seq_len, pos_len, pos)
+    if seq_len == 0 or batch_size == 0:
+        if output_thd:
+            return q_out.transpose(1, 2), k_out.transpose(1, 2), v_out.transpose(1, 2), qn2, kn2
+        return q_out, k_out, v_out, qn2, kn2
     cfg = _FWD_CONFIG
     grid = (num_heads, triton.cdiv(seq_len, cfg["BLOCK_S"]), batch_size)
     _rope_qkn_fwd_kernel[grid](
@@ -962,6 +970,8 @@ def _qkn_bwd_impl(gq, gk, gv, gqn2, gkn2, qkv, freqs, q_weight, k_weight, eps, p
     num_s_blocks = triton.cdiv(seq_len, cfg["BLOCK_S"])
     num_b_chunks = triton.cdiv(batch_size, cfg["BLOCK_B"])
     grad_qkv = torch.empty_like(qkv)
+    if seq_len == 0 or batch_size == 0:
+        return grad_qkv, torch.zeros_like(freqs), torch.zeros_like(q_weight), torch.zeros_like(k_weight)
     partials = torch.empty(
         (num_b_chunks * num_s_blocks, num_heads, head_dim // 2, 2), dtype=torch.float32, device=qkv.device
     )
