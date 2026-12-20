@@ -160,6 +160,14 @@ def align_conv1x1_weight_strides_for_ddp(raw_model) -> int:
 
     Must be called before the optimizer captures parameter references.
     """
+    skip_weights = set()
+    if getattr(raw_model, "packed_tokens", False):
+        from .z2_equivariant import Z2NormActConv
+        for module in raw_model.modules():
+            if isinstance(module, Z2NormActConv):
+                skip_weights.add(module.conv_e.weight)
+                skip_weights.add(module.conv_o.weight)
+
     aligned_count = 0
     for module in raw_model.modules():
         if not isinstance(module, torch.nn.Conv2d):
@@ -167,6 +175,7 @@ def align_conv1x1_weight_strides_for_ddp(raw_model) -> int:
         weight = module.weight
         if (
             weight is None
+            or weight in skip_weights
             or weight.ndim != 4
             or tuple(weight.shape[2:]) != (1, 1)
         ):
@@ -373,11 +382,22 @@ def _configure_persistent_swiglu(raw_model):
                         "default fused kernel.")
 
 
+def _fp32_prediv_allreduce_hook(process_group, bucket):
+    group = process_group if process_group is not None else torch.distributed.group.WORLD
+    tensor = bucket.buffer()
+    tensor.mul_(1.0 / group.size())
+    fut = torch.distributed.all_reduce(tensor, group=group, async_op=True).get_future()
+    return fut.then(lambda f: f.value()[0])
+
+
 def _maybe_register_ddp_comm_hook(ddp_model):
     if env_flag("KATAGO_DDP_BF16_GRAD_COMPRESSION", default=False):
         from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
         ddp_model.register_comm_hook(state=None, hook=default_hooks.bf16_compress_hook)
         logging.info("DDP: all-reducing gradients in bf16 (KATAGO_DDP_BF16_GRAD_COMPRESSION=1)")
+    elif env_flag("KATAGO_DDP_BUCKET_DIV_HOOK", default=True):
+        ddp_model.register_comm_hook(state=None, hook=_fp32_prediv_allreduce_hook)
+        logging.info("DDP: using bit-exact per-bucket fp32 pre-divide allreduce hook (KATAGO_DDP_BUCKET_DIV_HOOK=1)")
 
 
 def get_model_norms_only_at_print() -> bool:

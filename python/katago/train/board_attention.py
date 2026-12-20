@@ -24,6 +24,7 @@ replaced through the performance config entries "board_attn_fwd" and "board_attn
 """
 
 import torch
+from torch.library import triton_op, wrap_triton
 import triton
 import triton.language as tl
 
@@ -493,7 +494,15 @@ def _tma_hardware_ok(q: torch.Tensor, max_seqlen: int) -> bool:
 def _use_tma_fwd(q: torch.Tensor, max_seqlen: int) -> bool:
     if _TMA_FWD_SETTING == "0":
         return False
-    return _tma_hardware_ok(q, max_seqlen)
+    if _TMA_FWD_SETTING == "1":
+        return _tma_hardware_ok(q, max_seqlen)
+    if not _tma_hardware_ok(q, max_seqlen):
+        return False
+    # On sm_120 (RTX 5090 / RTX PRO 6000), pure-pointer @triton_op is faster than TMA both on GPU
+    # and in CPU dispatch (avoids TensorDescriptor creation and @custom_op Python overhead).
+    idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    major, _ = torch.cuda.get_device_capability(idx)
+    return major < 12
 
 
 def _use_tma_2pass_bwd(q: torch.Tensor, max_seqlen: int) -> bool:
@@ -641,8 +650,70 @@ def _varlen_backward(ctx, do, dlse):
 board_attention_varlen_forward.register_autograd(_varlen_backward, setup_context=_varlen_setup_context)
 
 
+@triton_op("katago::board_attention_varlen_fwd_triton", mutates_args={})
+def board_attention_varlen_fwd_triton(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor,
+    max_seqlen: int, scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _, H, T, D = q.shape
+    num_seqs = cu_seqlens.shape[0] - 1
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    o = torch.empty_like(q)
+    lse = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
+    cfg = _VARLEN_FWD_CONFIG
+    grid = lambda meta: (triton.cdiv(max_seqlen, meta["BLOCK_M"]), num_seqs * H)
+    wrap_triton(_varlen_fwd_kernel)[grid](
+        q, k, v, o, lse, cu_seqlens, scale * LOG2E, T, H,
+        D=D, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], IEEE=False,
+        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+    )
+    return o, lse
+
+
+@triton_op("katago::board_attention_varlen_bwd_triton", mutates_args={})
+def board_attention_varlen_bwd_triton(
+    do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    o: torch.Tensor, lse: torch.Tensor, cu_seqlens: torch.Tensor,
+    max_seqlen: int, scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _, H, T, D = q.shape
+    num_seqs = cu_seqlens.shape[0] - 1
+    q, k, v, o, do = q.contiguous(), k.contiguous(), v.contiguous(), o.contiguous(), do.contiguous()
+    delta = torch.empty((1, H, T), device=q.device, dtype=torch.float32)
+    wrap_triton(_attn_bwd_delta_kernel)[lambda meta: (triton.cdiv(T, meta["BLOCK_M"]), H)](
+        o, do, delta, T, D=D, BLOCK_M=64,
+    )
+    dq32 = torch.zeros((1, H, T, D), device=q.device, dtype=torch.float32)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    cfg = _VARLEN_BWD_CONFIG
+    grid = lambda meta: (triton.cdiv(max_seqlen, meta["BLOCK_N"]), num_seqs * H)
+    wrap_triton(_varlen_bwd_kernel)[grid](
+        q, k, v, do, lse, delta, cu_seqlens, dq32, dk, dv, scale, scale * LOG2E, T, H,
+        D=D, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], IEEE=False,
+        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+    )
+    return dq32.to(q.dtype), dk, dv
+
+
+def _varlen_triton_backward(ctx, do, dlse):
+    q, k, v, o, lse, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv = board_attention_varlen_bwd_triton(do, q, k, v, o, lse, cu_seqlens, ctx.max_seqlen, ctx.scale)
+    return dq, dk, dv, None, None, None
+
+
+board_attention_varlen_fwd_triton.register_autograd(_varlen_triton_backward, setup_context=_varlen_setup_context)
+
+
 def board_attention_varlen(q, k, v, cu_seqlens, max_seqlen, scale):
     """Attention within each board of a packed sequence. q, k, v: (1, H, T, D) in fp16, bf16 or fp32 holding several
     boards' tokens one after another, board b in rows cu_seqlens[b] to cu_seqlens[b + 1] - 1 (cu_seqlens int32,
     starting at 0 and ending at T). max_seqlen bounds every board's length. Returns (1, H, T, D)."""
+    if (
+        q.is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and not _use_tma_fwd(q, max_seqlen)
+        and not _use_tma_2pass_bwd(q, max_seqlen)
+    ):
+        return board_attention_varlen_fwd_triton(q, k, v, cu_seqlens, max_seqlen, scale)[0]
     return board_attention_varlen_forward(q, k, v, cu_seqlens, max_seqlen, scale)[0]

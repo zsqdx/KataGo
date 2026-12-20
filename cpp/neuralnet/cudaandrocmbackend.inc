@@ -3696,7 +3696,8 @@ struct TransformerAttentionBlock {
     void* workspaceBuf,
     size_t workspaceBytes,
     void** pendingTrunkDelta = NULL,
-    TrunkRowSumSq* trunkRowSumSq = NULL
+    TrunkRowSumSq* trunkRowSumSq = NULL,
+    bool* pendingTrunkDeltaIsZ2EO = NULL
   ) const {
     (void)maskSumBuf;
 
@@ -3707,6 +3708,7 @@ struct TransformerAttentionBlock {
 
     // NHWC: trunk is [N, XY, C]. RMSNorm + mask zeroing, with any deferred residual add fused in.
     const void* pendingDeltaIn = (pendingTrunkDelta != NULL) ? *pendingTrunkDelta : NULL;
+    const bool pendingDeltaIsEO = (pendingTrunkDeltaIsZ2EO != NULL) && *pendingTrunkDeltaIsZ2EO;
 #ifdef KATAGO_GPU_HIP
     // Exact boards with the combined layout: the QKV GEMM applies preLN itself from the trunk's row
     // statistics (see foldsPreLNGain and TrunkRowSumSq), unless its hipBLAS candidate runs, which
@@ -3721,13 +3723,35 @@ struct TransformerAttentionBlock {
     const bool preLNInQKVGemm = false;
     (void)trunkRowSumSq;
 #endif
+    bool z2PreLNSplitFused = false;
+#ifdef KATAGO_GPU_CUDA
+    if(isZ2 && usingFP16 && inChannels % 128 == 0 && inChannels <= 1024) {
+      testAssert(batchSize % 2 == 0);
+      customCudaZ2RMSNormSplitNHWC(
+        (half*)trunkBuf,
+        pendingDeltaIsEO ? (const half*)pendingDeltaIn : NULL,
+        (!pendingDeltaIsEO) ? (const half*)pendingDeltaIn : NULL,
+        (half*)trunkScratchBuf,
+        (const half*)preLN.weightBuf.buf,
+        (const half*)maskBuf,
+        batchSize / 2, seqLen, inChannels, preLN.epsilon, cudaHandles->stream);
+      CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+      z2PreLNSplitFused = true;
+    }
+#endif
     auto runPreLN = [&]() {
+      if(pendingDeltaIsEO) {
+        testAssert(batchSize % 2 == 0);
+        applyZ2HadamardInplace(usingFP16, *pendingTrunkDelta, (size_t)(batchSize / 2) * seqLen * preLN.numChannels, cudaHandles->stream, name.c_str());
+      }
       preLN.apply(cudaHandles, batchSize, seqLen, trunkBuf, trunkScratchBuf, maskBuf, pendingDeltaIn);
     };
-    if(!preLNInQKVGemm)
+    if(!z2PreLNSplitFused && !preLNInQKVGemm)
       runPreLN();
     if(pendingTrunkDelta != NULL)
       *pendingTrunkDelta = NULL;
+    if(pendingTrunkDeltaIsZ2EO != NULL)
+      *pendingTrunkDeltaIsZ2EO = false;
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
     CudaUtils::debugPrint3D(KATAGO_GPU_BACKEND_NAME " Attn RMSNorm out", trunkScratchBuf, batchSize, inChannels, seqLen, usingNHWC, usingFP16, maskBuf);
@@ -3801,10 +3825,12 @@ struct TransformerAttentionBlock {
         batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qStrideElts, kvStrideElts, dot2Rope, cudaHandles->stream);
     };
 #endif
+    bool z2RopeQknFused = false;
     if(isZ2) {
       testAssert(batchSize % 2 == 0);
       const int halfTokens = (batchSize / 2) * seqLen;
-      applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
+      if(!z2PreLNSplitFused)
+        applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
       if(useCombinedQKV) {
         const int combinedN = qTotalDim + kTotalDim + vTotalDim;
         qPtr = qkvBuf.buf;
@@ -3817,7 +3843,21 @@ struct TransformerAttentionBlock {
           cudaHandles, scratch, usingFP16, name + ":z2qkv",
           combinedN, halfTokens, inChannels, qkvPackedWeights.buf, trunkScratchBuf, qkvBuf.buf
         );
-        applyZ2HadamardInplace(usingFP16, qkvBuf.buf, (size_t)halfTokens * combinedN, cudaHandles->stream, name.c_str());
+#ifdef KATAGO_GPU_CUDA
+        if(usingFP16 && useRope && learnableRope && useQKNorm &&
+           numHeads == numKVHeads && qHeadDim == vHeadDim &&
+           (qHeadDim == 32 || qHeadDim == 64) && ropeNumPairs == qHeadDim / 2 && !fuseRopeIntoDot2Prep) {
+          customCudaZ2HadamardRoPEQKNormLearnable(
+            (half*)qkvBuf.buf, (const float*)ropeFreqsBuf.buf,
+            (const float*)qNormWeightBuf.buf, (const float*)kNormWeightBuf.buf,
+            qNormEps, kNormEps,
+            batchSize / 2, seqLen, numHeads, qHeadDim, vHeadDim, nnXLen, cudaHandles->stream);
+          CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+          z2RopeQknFused = true;
+        }
+        else
+#endif
+          applyZ2HadamardInplace(usingFP16, qkvBuf.buf, (size_t)halfTokens * combinedN, cudaHandles->stream, name.c_str());
       }
       else {
         qPtr = qkvBuf.buf;
@@ -3936,7 +3976,7 @@ struct TransformerAttentionBlock {
 
     // Step 3: Apply RoPE to Q and K
     // Q is [qTotalDim, seqLen*batchSize] column-major = [batchSize*seqLen, qTotalDim] row-major
-    if(useRope && !fuseRopeIntoDot2Prep) {
+    if(useRope && !fuseRopeIntoDot2Prep && !z2RopeQknFused) {
       // The fused Q+K kernels assume each KV head maps to a whole number of query heads.
       // Models always satisfy this, but fall back to separate launches if not.
       bool fuseQK = (numHeads % numKVHeads == 0);
@@ -3998,7 +4038,7 @@ struct TransformerAttentionBlock {
     }
 
     // Step 3.5: Apply QK-Norm to Q and K (after RoPE, matching PyTorch)
-    if(useQKNorm) {
+    if(useQKNorm && !z2RopeQknFused) {
       if(!usingFP16) {
         customCudaApplyQKNorm(
           (float*)qPtr, (float*)kPtr,
@@ -4315,6 +4355,14 @@ struct TransformerAttentionBlock {
         cudaHandles, scratch, usingFP16, name + ":z2out",
         inChannels, halfTokens, outInDim, z2OutProjWeights.buf, attnOutBuf.buf, trunkScratchBuf
       );
+#ifdef KATAGO_GPU_CUDA
+      if(usingFP16 && pendingTrunkDelta != NULL && pendingTrunkDeltaIsZ2EO != NULL &&
+         inChannels % 128 == 0 && inChannels <= 1024) {
+        *pendingTrunkDelta = trunkScratchBuf;
+        *pendingTrunkDeltaIsZ2EO = true;
+      }
+      else
+#endif
       if(maskBuf == NULL) {
         applyZ2HadamardAddInplace(usingFP16, trunkBuf, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
         if(trunkRowSumSq != NULL)
@@ -4600,7 +4648,8 @@ struct TransformerFFNBlock {
     void** pendingTrunkDelta = NULL,
     TrunkRowSumSq* trunkRowSumSq = NULL,
     const BatchNormLayer* outNorm = NULL,
-    void* outNormBuf = NULL
+    void* outNormBuf = NULL,
+    bool* pendingTrunkDeltaIsZ2EO = NULL
   ) const {
     testAssert(outNorm == NULL || maskBuf == NULL);
     (void)maskSumBuf;
@@ -4612,6 +4661,7 @@ struct TransformerFFNBlock {
     // GEMM, that GEMM applies it itself from the trunk's row statistics (see foldsPreLNGain and
     // TrunkRowSumSq), unless its hipBLAS candidate runs, which applies preLN first.
     const void* pendingDeltaIn = (pendingTrunkDelta != NULL) ? *pendingTrunkDelta : NULL;
+    const bool pendingDeltaIsEO = (pendingTrunkDeltaIsZ2EO != NULL) && *pendingTrunkDeltaIsZ2EO;
 #ifdef KATAGO_GPU_HIP
     const bool preLNInFFNGemm =
       maskBuf == NULL && pendingDeltaIn == NULL && trunkRowSumSq != NULL && usesTrunkRowSumSq(cudaHandles, batchSize);
@@ -4623,13 +4673,35 @@ struct TransformerFFNBlock {
     const bool preLNInFFNGemm = false;
     (void)trunkRowSumSq;
 #endif
+    bool z2PreLNSplitFused = false;
+#ifdef KATAGO_GPU_CUDA
+    if(isZ2 && usingFP16 && numChannels % 128 == 0 && numChannels <= 1024) {
+      testAssert(batchSize % 2 == 0);
+      customCudaZ2RMSNormSplitNHWC(
+        (half*)trunkBuf,
+        pendingDeltaIsEO ? (const half*)pendingDeltaIn : NULL,
+        (!pendingDeltaIsEO) ? (const half*)pendingDeltaIn : NULL,
+        (half*)trunkScratchBuf,
+        (const half*)preLN.weightBuf.buf,
+        (const half*)maskBuf,
+        batchSize / 2, seqLen, numChannels, preLN.epsilon, cudaHandles->stream);
+      CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+      z2PreLNSplitFused = true;
+    }
+#endif
     auto runPreLN = [&]() {
+      if(pendingDeltaIsEO) {
+        testAssert(batchSize % 2 == 0);
+        applyZ2HadamardInplace(usingFP16, *pendingTrunkDelta, (size_t)(batchSize / 2) * seqLen * preLN.numChannels, cudaHandles->stream, name.c_str());
+      }
       preLN.apply(cudaHandles, batchSize, seqLen, trunkBuf, trunkScratchBuf, maskBuf, pendingDeltaIn);
     };
-    if(!preLNInFFNGemm)
+    if(!z2PreLNSplitFused && !preLNInFFNGemm)
       runPreLN();
     if(pendingTrunkDelta != NULL)
       *pendingTrunkDelta = NULL;
+    if(pendingTrunkDeltaIsZ2EO != NULL)
+      *pendingTrunkDeltaIsZ2EO = false;
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
     CudaUtils::debugPrint3D(KATAGO_GPU_BACKEND_NAME " FFN RMSNorm out", trunkScratchBuf, batchSize, numChannels, seqLen, usingNHWC, usingFP16, maskBuf);
@@ -4638,7 +4710,8 @@ struct TransformerFFNBlock {
     if(isZ2) {
       testAssert(batchSize % 2 == 0);
       const int halfTokens = (batchSize / 2) * seqLen;
-      applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
+      if(!z2PreLNSplitFused)
+        applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
 
       SizedBuf<void*> ffnX13Buf(scratch->allocator, scratch->getBufSizeXY(2 * ffnChannels));
       SizedBuf<void*> ffnActBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
@@ -4661,6 +4734,14 @@ struct TransformerFFNBlock {
         numChannels, halfTokens, ffnChannels, z2Linear2Weights.buf, ffnActBuf.buf, trunkScratchBuf
       );
 
+#ifdef KATAGO_GPU_CUDA
+      if(usingFP16 && outNorm == NULL && pendingTrunkDelta != NULL && pendingTrunkDeltaIsZ2EO != NULL &&
+         numChannels % 128 == 0 && numChannels <= 1024) {
+        *pendingTrunkDelta = trunkScratchBuf;
+        *pendingTrunkDeltaIsZ2EO = true;
+      }
+      else
+#endif
       if(maskBuf == NULL) {
         applyZ2HadamardAddInplace(usingFP16, trunkBuf, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
         if(trunkRowSumSq != NULL)
@@ -4972,9 +5053,28 @@ void BlockStack::apply(
   // pendingDelta points at the deferred delta (in trunkScratchBuf) when one is outstanding,
   // and it must be flushed into trunkBuf before anything other than a transformer block reads trunk.
   void* pendingDelta = NULL;
+  bool pendingDeltaIsZ2EO = false;
   auto flushPendingDelta = [&]() {
     if(pendingDelta == NULL)
       return;
+    if(pendingDeltaIsZ2EO) {
+      testAssert(batchSize % 2 == 0);
+      const size_t halfElems = (size_t)(batchSize / 2) * (size_t)(nnXLen * nnYLen) * (size_t)trunkNumChannels;
+      if(maskBuf == NULL) {
+        applyZ2HadamardAddInplace(usingFP16, trunkBuf, pendingDelta, halfElems, cudaHandles->stream, "BlockStack::flushPendingDelta");
+      }
+      else {
+        applyZ2HadamardInplace(usingFP16, pendingDelta, halfElems, cudaHandles->stream, "BlockStack::flushPendingDelta");
+        if(!usingFP16)
+          customCudaMaskedResidualAddNHWC((float*)trunkBuf, (const float*)pendingDelta, (const float*)maskBuf, batchSize, nnXLen*nnYLen, trunkNumChannels,cudaHandles->stream);
+        else
+          customCudaMaskedResidualAddNHWC((half*)trunkBuf, (const half*)pendingDelta, (const half*)maskBuf, batchSize, nnXLen*nnYLen, trunkNumChannels,cudaHandles->stream);
+      }
+      CUDA_ERR("BlockStack::flushPendingDelta", cudaPeekAtLastError());
+      pendingDelta = NULL;
+      pendingDeltaIsZ2EO = false;
+      return;
+    }
     if(!usingFP16)
       customCudaMaskedResidualAddNHWC((float*)trunkBuf, (const float*)pendingDelta, (const float*)maskBuf, batchSize, nnXLen*nnYLen, trunkNumChannels,cudaHandles->stream);
     else
@@ -4983,10 +5083,12 @@ void BlockStack::apply(
     pendingDelta = NULL;
   };
   void** pendingDeltaArg = cudaHandles->fuseResidualNorm ? &pendingDelta : NULL;
+  bool* pendingDeltaIsZ2EOArg = cudaHandles->fuseResidualNorm ? &pendingDeltaIsZ2EO : NULL;
 #ifdef DEBUG_INTERMEDIATE_VALUES
   // Deferral would make the residual debug prints inside the transformer blocks show a stale
   // trunk, so disable it entirely when debug printing is compiled in.
   pendingDeltaArg = NULL;
+  pendingDeltaIsZ2EOArg = NULL;
 #endif
   // ROCm, exact boards: see TrunkRowSumSq. Stays valid only across transformer blocks.
   TrunkRowSumSq trunkRowSumSq;
@@ -5089,7 +5191,8 @@ void BlockStack::apply(
         workspaceBuf,
         workspaceBytes,
         pendingDeltaArg,
-        trunkRowSumSqArg
+        trunkRowSumSqArg,
+        pendingDeltaIsZ2EOArg
       );
     }
     else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
@@ -5109,7 +5212,8 @@ void BlockStack::apply(
         pendingDeltaArg,
         trunkRowSumSqArg,
         takesFinalNorm ? finalNorm : NULL,
-        takesFinalNorm ? finalNormBuf : NULL
+        takesFinalNorm ? finalNormBuf : NULL,
+        pendingDeltaIsZ2EOArg
       );
       finalNormDone |= takesFinalNorm;
     }

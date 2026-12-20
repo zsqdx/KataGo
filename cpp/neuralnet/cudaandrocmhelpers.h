@@ -273,6 +273,24 @@ void customCudaZ2HadamardSwiGLU(
   const half* inX13EO, half* outActEO, int halfTokens, int ffnChannels, cudaStream_t stream
 );
 
+// Fused Z2 Hadamard merge + learnable 2D RoPE + QK-Norm in-place on combined FP16 QKV
+// [2*halfTokens, (2*H*D + H*Dv)] when numHeads == numKVHeads and qHeadDim == vHeadDim in {32, 64}.
+// Implemented on CUDA only; declarations are harmless on ROCm.
+void customCudaZ2HadamardRoPEQKNormLearnable(
+  half* qkvBuf, const float* freqs, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int halfBatch, int seqLen, int numHeads, int qHeadDim, int vHeadDim, int nnXLen, cudaStream_t stream
+);
+
+// Fused Z2 [optional residual add in EO or UV basis] + RMSNorm + Z2 Hadamard split (FP16 NHWC).
+// outEO may alias deltaEO or deltaUV (each warp reads and writes only its own twin pair).
+// Implemented on CUDA only; declarations are harmless on ROCm.
+void customCudaZ2RMSNormSplitNHWC(
+  half* trunk, const half* deltaEO, const half* deltaUV, half* outEO,
+  const half* gamma, const half* mask,
+  int halfN, int xySize, int cSize, float epsilon, cudaStream_t stream
+);
+
 // Pack NHWC twin streams [2B, XY, C] = [h_u; h_v] into [2B, XY, 2C] = [[h_u, h_v]; [h_v, h_u]].
 void customCudaZ2ConcatTwinStreamsNHWC(
   const float* inTwin, float* outHeads, int halfTokens, int cSize, cudaStream_t stream

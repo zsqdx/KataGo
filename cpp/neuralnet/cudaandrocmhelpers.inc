@@ -5499,6 +5499,407 @@ void customCudaZ2HadamardSwiGLU(
   }
 }
 
+#ifdef KATAGO_GPU_CUDA
+__global__ __launch_bounds__(128)
+void z2HadamardRoPEQKNormLearnableHalfD32Kernel(
+  half* __restrict__ qkvBuf,
+  const float* __restrict__ freqs,
+  const float* __restrict__ qScale,
+  const float* __restrict__ kScale,
+  float qEps,
+  float kEps,
+  size_t halfTokens,
+  int seqLen,
+  int numHeads,
+  int nnXLen
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const int lane = threadIdx.x & 31;
+  const int warpInBlock = threadIdx.x >> 5;
+  const int warpsPerBlock = blockDim.x >> 5;
+  const size_t totalWarps = (size_t)gridDim.x * (size_t)warpsPerBlock;
+  const size_t totalHeadPairs = halfTokens * (size_t)numHeads;
+  const int qTot = numHeads * 32;
+  const int combinedN = 3 * qTot;
+  const size_t halfStride = halfTokens * (size_t)combinedN;
+  const int pair = lane >> 1;
+  const int isOdd = lane & 1;
+  const float qScaleVal = qScale[lane];
+  const float kScaleVal = kScale[lane];
+  constexpr float invD = 1.0f / 32.0f;
+
+  for(size_t idx = (size_t)blockIdx.x * (size_t)warpsPerBlock + (size_t)warpInBlock;
+      idx < totalHeadPairs;
+      idx += totalWarps) {
+    const size_t tok = idx / (size_t)numHeads;
+    const int h = (int)(idx - tok * (size_t)numHeads);
+    const int xy = (int)(tok % (size_t)seqLen);
+    const int x = xy % nnXLen;
+    const int y = xy / nnXLen;
+    const float freqX = freqs[(h * 16 + pair) * 2 + 0];
+    const float freqY = freqs[(h * 16 + pair) * 2 + 1];
+    const float angle = (float)x * freqX + (float)y * freqY;
+    float sn, cs;
+    KATAGO_GPU_SINCOSF(angle, &sn, &cs);
+
+    half* rowE = qkvBuf + tok * (size_t)combinedN;
+    half* rowO = rowE + halfStride;
+
+    // Q: Hadamard merge -> 2D RoPE -> QK-Norm
+    {
+      const int qOff = h * 32 + lane;
+      const float qe = __half2float(rowE[qOff]);
+      const float qo = __half2float(rowO[qOff]);
+      const float xu = (qe + qo) * Z2_INV_SQRT2;
+      const float xv = (qe - qo) * Z2_INV_SQRT2;
+      const float xuO = __shfl_xor_sync(0xffffffffu, xu, 1);
+      const float xvO = __shfl_xor_sync(0xffffffffu, xv, 1);
+      const float ru = isOdd ? (xuO * sn + xu * cs) : (xu * cs - xuO * sn);
+      const float rv = isOdd ? (xvO * sn + xv * cs) : (xv * cs - xvO * sn);
+      const float invRmsU = rsqrtf(warpReduceSumFloat(ru * ru) * invD + qEps);
+      const float invRmsV = rsqrtf(warpReduceSumFloat(rv * rv) * invD + qEps);
+      rowE[qOff] = __float2half(ru * invRmsU * qScaleVal);
+      rowO[qOff] = __float2half(rv * invRmsV * qScaleVal);
+    }
+
+    // K: Hadamard merge -> 2D RoPE -> QK-Norm (reuses cs, sn)
+    {
+      const int kOff = qTot + h * 32 + lane;
+      const float ke = __half2float(rowE[kOff]);
+      const float ko = __half2float(rowO[kOff]);
+      const float xu = (ke + ko) * Z2_INV_SQRT2;
+      const float xv = (ke - ko) * Z2_INV_SQRT2;
+      const float xuO = __shfl_xor_sync(0xffffffffu, xu, 1);
+      const float xvO = __shfl_xor_sync(0xffffffffu, xv, 1);
+      const float ru = isOdd ? (xuO * sn + xu * cs) : (xu * cs - xuO * sn);
+      const float rv = isOdd ? (xvO * sn + xv * cs) : (xv * cs - xvO * sn);
+      const float invRmsU = rsqrtf(warpReduceSumFloat(ru * ru) * invD + kEps);
+      const float invRmsV = rsqrtf(warpReduceSumFloat(rv * rv) * invD + kEps);
+      rowE[kOff] = __float2half(ru * invRmsU * kScaleVal);
+      rowO[kOff] = __float2half(rv * invRmsV * kScaleVal);
+    }
+
+    // V: Hadamard merge only
+    {
+      const int vOff = 2 * qTot + h * 32 + lane;
+      const float ve = __half2float(rowE[vOff]);
+      const float vo = __half2float(rowO[vOff]);
+      rowE[vOff] = __float2half((ve + vo) * Z2_INV_SQRT2);
+      rowO[vOff] = __float2half((ve - vo) * Z2_INV_SQRT2);
+    }
+  }
+#else
+  (void)qkvBuf; (void)freqs; (void)qScale; (void)kScale; (void)qEps; (void)kEps;
+  (void)halfTokens; (void)seqLen; (void)numHeads; (void)nnXLen;
+#endif
+}
+
+__global__ __launch_bounds__(128)
+void z2HadamardRoPEQKNormLearnableHalfD64Kernel(
+  half* __restrict__ qkvBuf,
+  const float* __restrict__ freqs,
+  const float* __restrict__ qScale,
+  const float* __restrict__ kScale,
+  float qEps,
+  float kEps,
+  size_t halfTokens,
+  int seqLen,
+  int numHeads,
+  int nnXLen
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const int lane = threadIdx.x & 31;  // each lane owns pair = lane (dims 2*lane, 2*lane+1)
+  const int warpInBlock = threadIdx.x >> 5;
+  const int warpsPerBlock = blockDim.x >> 5;
+  const size_t totalWarps = (size_t)gridDim.x * (size_t)warpsPerBlock;
+  const size_t totalHeadPairs = halfTokens * (size_t)numHeads;
+  const int qTot = numHeads * 64;
+  const int combinedN = 3 * qTot;
+  const size_t halfStride = halfTokens * (size_t)combinedN;
+  const float qScale0 = qScale[2 * lane + 0];
+  const float qScale1 = qScale[2 * lane + 1];
+  const float kScale0 = kScale[2 * lane + 0];
+  const float kScale1 = kScale[2 * lane + 1];
+  constexpr float invD = 1.0f / 64.0f;
+
+  for(size_t idx = (size_t)blockIdx.x * (size_t)warpsPerBlock + (size_t)warpInBlock;
+      idx < totalHeadPairs;
+      idx += totalWarps) {
+    const size_t tok = idx / (size_t)numHeads;
+    const int h = (int)(idx - tok * (size_t)numHeads);
+    const int xy = (int)(tok % (size_t)seqLen);
+    const int x = xy % nnXLen;
+    const int y = xy / nnXLen;
+    const float freqX = freqs[(h * 32 + lane) * 2 + 0];
+    const float freqY = freqs[(h * 32 + lane) * 2 + 1];
+    const float angle = (float)x * freqX + (float)y * freqY;
+    float sn, cs;
+    KATAGO_GPU_SINCOSF(angle, &sn, &cs);
+
+    half2* rowE2 = reinterpret_cast<half2*>(qkvBuf + tok * (size_t)combinedN);
+    half2* rowO2 = reinterpret_cast<half2*>(qkvBuf + tok * (size_t)combinedN + halfStride);
+
+    // Q: Hadamard merge -> 2D RoPE -> QK-Norm
+    {
+      const int qOff2 = h * 32 + lane;
+      const float2 qe = __half22float2(rowE2[qOff2]);
+      const float2 qo = __half22float2(rowO2[qOff2]);
+      const float xu0 = (qe.x + qo.x) * Z2_INV_SQRT2;
+      const float xu1 = (qe.y + qo.y) * Z2_INV_SQRT2;
+      const float xv0 = (qe.x - qo.x) * Z2_INV_SQRT2;
+      const float xv1 = (qe.y - qo.y) * Z2_INV_SQRT2;
+      const float ru0 = xu0 * cs - xu1 * sn;
+      const float ru1 = xu0 * sn + xu1 * cs;
+      const float rv0 = xv0 * cs - xv1 * sn;
+      const float rv1 = xv0 * sn + xv1 * cs;
+      const float invRmsU = rsqrtf(warpReduceSumFloat(ru0 * ru0 + ru1 * ru1) * invD + qEps);
+      const float invRmsV = rsqrtf(warpReduceSumFloat(rv0 * rv0 + rv1 * rv1) * invD + qEps);
+      rowE2[qOff2] = __halves2half2(__float2half(ru0 * invRmsU * qScale0), __float2half(ru1 * invRmsU * qScale1));
+      rowO2[qOff2] = __halves2half2(__float2half(rv0 * invRmsV * qScale0), __float2half(rv1 * invRmsV * qScale1));
+    }
+
+    // K: Hadamard merge -> 2D RoPE -> QK-Norm (reuses cs, sn)
+    {
+      const int kOff2 = (qTot >> 1) + h * 32 + lane;
+      const float2 ke = __half22float2(rowE2[kOff2]);
+      const float2 ko = __half22float2(rowO2[kOff2]);
+      const float xu0 = (ke.x + ko.x) * Z2_INV_SQRT2;
+      const float xu1 = (ke.y + ko.y) * Z2_INV_SQRT2;
+      const float xv0 = (ke.x - ko.x) * Z2_INV_SQRT2;
+      const float xv1 = (ke.y - ko.y) * Z2_INV_SQRT2;
+      const float ru0 = xu0 * cs - xu1 * sn;
+      const float ru1 = xu0 * sn + xu1 * cs;
+      const float rv0 = xv0 * cs - xv1 * sn;
+      const float rv1 = xv0 * sn + xv1 * cs;
+      const float invRmsU = rsqrtf(warpReduceSumFloat(ru0 * ru0 + ru1 * ru1) * invD + kEps);
+      const float invRmsV = rsqrtf(warpReduceSumFloat(rv0 * rv0 + rv1 * rv1) * invD + kEps);
+      rowE2[kOff2] = __halves2half2(__float2half(ru0 * invRmsU * kScale0), __float2half(ru1 * invRmsU * kScale1));
+      rowO2[kOff2] = __halves2half2(__float2half(rv0 * invRmsV * kScale0), __float2half(rv1 * invRmsV * kScale1));
+    }
+
+    // V: Hadamard merge only
+    {
+      const int vOff2 = qTot + h * 32 + lane;
+      const float2 ve = __half22float2(rowE2[vOff2]);
+      const float2 vo = __half22float2(rowO2[vOff2]);
+      rowE2[vOff2] = __halves2half2(__float2half((ve.x + vo.x) * Z2_INV_SQRT2), __float2half((ve.y + vo.y) * Z2_INV_SQRT2));
+      rowO2[vOff2] = __halves2half2(__float2half((ve.x - vo.x) * Z2_INV_SQRT2), __float2half((ve.y - vo.y) * Z2_INV_SQRT2));
+    }
+  }
+#else
+  (void)qkvBuf; (void)freqs; (void)qScale; (void)kScale; (void)qEps; (void)kEps;
+  (void)halfTokens; (void)seqLen; (void)numHeads; (void)nnXLen;
+#endif
+}
+
+void customCudaZ2HadamardRoPEQKNormLearnable(
+  half* qkvBuf, const float* freqs, const float* qScale, const float* kScale,
+  float qEps, float kEps,
+  int halfBatch, int seqLen, int numHeads, int qHeadDim, int vHeadDim, int nnXLen, cudaStream_t stream
+) {
+  if(halfBatch <= 0 || seqLen <= 0 || numHeads <= 0) return;
+  if(qHeadDim != vHeadDim || (qHeadDim != 32 && qHeadDim != 64))
+    throw std::runtime_error("customCudaZ2HadamardRoPEQKNormLearnable requires qHeadDim == vHeadDim in {32, 64}");
+  const size_t halfTokens = (size_t)halfBatch * (size_t)seqLen;
+  const size_t totalHeadPairs = halfTokens * (size_t)numHeads;
+  const int threads = 128;
+  const int warpsPerBlock = threads / 32;
+  size_t blocks = (totalHeadPairs + (size_t)warpsPerBlock - 1) / (size_t)warpsPerBlock;
+  if(blocks > 65535) blocks = 65535;
+  if(qHeadDim == 32) {
+    z2HadamardRoPEQKNormLearnableHalfD32Kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+      qkvBuf, freqs, qScale, kScale, qEps, kEps, halfTokens, seqLen, numHeads, nnXLen
+    );
+  }
+  else {
+    z2HadamardRoPEQKNormLearnableHalfD64Kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+      qkvBuf, freqs, qScale, kScale, qEps, kEps, halfTokens, seqLen, numHeads, nnXLen
+    );
+  }
+}
+
+template<int C, int DELTA_MODE>
+__global__ __launch_bounds__(256)
+void z2RMSNormSplitNHWCHalfWarpKernel(
+  half* trunk,
+  const half* delta,
+  half* outEO,
+  const half* __restrict__ gamma,
+  const half* __restrict__ mask,
+  int halfPositions,
+  float epsilon
+) {
+  static_assert(C > 0 && C % 128 == 0, "z2RMSNormSplitNHWCHalfWarpKernel requires C % 128 == 0");
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  constexpr int PER = C / 128;  // uint2 (4 halfs) per lane
+  const int pos = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if(pos >= halfPositions)
+    return;
+  const int posV = pos + halfPositions;
+  const float maskU = (mask != NULL) ? __half2float(mask[pos]) : 1.0f;
+  const float maskV = (mask != NULL) ? __half2float(mask[posV]) : 1.0f;
+  uint2* rowU = reinterpret_cast<uint2*>(trunk + (size_t)pos * C);
+  uint2* rowV = reinterpret_cast<uint2*>(trunk + (size_t)posV * C);
+  const uint2* dRow0 = (DELTA_MODE != 0) ? reinterpret_cast<const uint2*>(delta + (size_t)pos * C) : NULL;
+  const uint2* dRow1 = (DELTA_MODE != 0) ? reinterpret_cast<const uint2*>(delta + (size_t)posV * C) : NULL;
+
+  float vu[PER * 4];
+  float vv[PER * 4];
+  float accU = 0.0f;
+  float accV = 0.0f;
+
+  #pragma unroll
+  for(int j = 0; j < PER; j++) {
+    const int idx = j * 32 + lane;
+    uint2 uu = rowU[idx];
+    uint2 uv = rowV[idx];
+    float2 u01 = __half22float2(*reinterpret_cast<const half2*>(&uu.x));
+    float2 u23 = __half22float2(*reinterpret_cast<const half2*>(&uu.y));
+    float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&uv.x));
+    float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&uv.y));
+
+    if(DELTA_MODE == 1) {
+      // delta is in Z2 (e, o) basis: trunk_u += (de+do)/sqrt(2)*maskU, trunk_v += (de-do)/sqrt(2)*maskV
+      uint2 de = dRow0[idx];
+      uint2 doo = dRow1[idx];
+      float2 e01 = __half22float2(*reinterpret_cast<const half2*>(&de.x));
+      float2 e23 = __half22float2(*reinterpret_cast<const half2*>(&de.y));
+      float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&doo.x));
+      float2 o23 = __half22float2(*reinterpret_cast<const half2*>(&doo.y));
+      half2 hu01 = __halves2half2(
+        __float2half(u01.x + (e01.x + o01.x) * Z2_INV_SQRT2 * maskU),
+        __float2half(u01.y + (e01.y + o01.y) * Z2_INV_SQRT2 * maskU));
+      half2 hu23 = __halves2half2(
+        __float2half(u23.x + (e23.x + o23.x) * Z2_INV_SQRT2 * maskU),
+        __float2half(u23.y + (e23.y + o23.y) * Z2_INV_SQRT2 * maskU));
+      half2 hv01 = __halves2half2(
+        __float2half(v01.x + (e01.x - o01.x) * Z2_INV_SQRT2 * maskV),
+        __float2half(v01.y + (e01.y - o01.y) * Z2_INV_SQRT2 * maskV));
+      half2 hv23 = __halves2half2(
+        __float2half(v23.x + (e23.x - o23.x) * Z2_INV_SQRT2 * maskV),
+        __float2half(v23.y + (e23.y - o23.y) * Z2_INV_SQRT2 * maskV));
+      uint2 wu, wv;
+      wu.x = *reinterpret_cast<uint32_t*>(&hu01);
+      wu.y = *reinterpret_cast<uint32_t*>(&hu23);
+      wv.x = *reinterpret_cast<uint32_t*>(&hv01);
+      wv.y = *reinterpret_cast<uint32_t*>(&hv23);
+      rowU[idx] = wu;
+      rowV[idx] = wv;
+      u01 = __half22float2(hu01);
+      u23 = __half22float2(hu23);
+      v01 = __half22float2(hv01);
+      v23 = __half22float2(hv23);
+    }
+    else if(DELTA_MODE == 2) {
+      // delta is in (u, v) basis: trunk += delta * mask
+      uint2 du = dRow0[idx];
+      uint2 dv = dRow1[idx];
+      float2 du01 = __half22float2(*reinterpret_cast<const half2*>(&du.x));
+      float2 du23 = __half22float2(*reinterpret_cast<const half2*>(&du.y));
+      float2 dv01 = __half22float2(*reinterpret_cast<const half2*>(&dv.x));
+      float2 dv23 = __half22float2(*reinterpret_cast<const half2*>(&dv.y));
+      half2 hu01 = __halves2half2(__float2half(u01.x + du01.x * maskU), __float2half(u01.y + du01.y * maskU));
+      half2 hu23 = __halves2half2(__float2half(u23.x + du23.x * maskU), __float2half(u23.y + du23.y * maskU));
+      half2 hv01 = __halves2half2(__float2half(v01.x + dv01.x * maskV), __float2half(v01.y + dv01.y * maskV));
+      half2 hv23 = __halves2half2(__float2half(v23.x + dv23.x * maskV), __float2half(v23.y + dv23.y * maskV));
+      uint2 wu, wv;
+      wu.x = *reinterpret_cast<uint32_t*>(&hu01);
+      wu.y = *reinterpret_cast<uint32_t*>(&hu23);
+      wv.x = *reinterpret_cast<uint32_t*>(&hv01);
+      wv.y = *reinterpret_cast<uint32_t*>(&hv23);
+      rowU[idx] = wu;
+      rowV[idx] = wv;
+      u01 = __half22float2(hu01);
+      u23 = __half22float2(hu23);
+      v01 = __half22float2(hv01);
+      v23 = __half22float2(hv23);
+    }
+
+    vu[4*j+0] = u01.x * maskU; vu[4*j+1] = u01.y * maskU;
+    vu[4*j+2] = u23.x * maskU; vu[4*j+3] = u23.y * maskU;
+    vv[4*j+0] = v01.x * maskV; vv[4*j+1] = v01.y * maskV;
+    vv[4*j+2] = v23.x * maskV; vv[4*j+3] = v23.y * maskV;
+
+    accU += vu[4*j+0]*vu[4*j+0] + vu[4*j+1]*vu[4*j+1] + vu[4*j+2]*vu[4*j+2] + vu[4*j+3]*vu[4*j+3];
+    accV += vv[4*j+0]*vv[4*j+0] + vv[4*j+1]*vv[4*j+1] + vv[4*j+2]*vv[4*j+2] + vv[4*j+3]*vv[4*j+3];
+  }
+
+  accU = warpReduceSumFloat(accU);
+  accV = warpReduceSumFloat(accV);
+  const float rmsU = rsqrtf(accU / (float)C + epsilon);
+  const float rmsV = rsqrtf(accV / (float)C + epsilon);
+
+  uint2* oRowE = reinterpret_cast<uint2*>(outEO + (size_t)pos * C);
+  uint2* oRowO = reinterpret_cast<uint2*>(outEO + (size_t)posV * C);
+  #pragma unroll
+  for(int j = 0; j < PER; j++) {
+    const int idx = j * 32 + lane;
+    const uint2 g = reinterpret_cast<const uint2*>(gamma)[idx];
+    const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&g.x));
+    const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&g.y));
+    const float nu0 = vu[4*j+0] * rmsU * g01.x * maskU;
+    const float nu1 = vu[4*j+1] * rmsU * g01.y * maskU;
+    const float nu2 = vu[4*j+2] * rmsU * g23.x * maskU;
+    const float nu3 = vu[4*j+3] * rmsU * g23.y * maskU;
+    const float nv0 = vv[4*j+0] * rmsV * g01.x * maskV;
+    const float nv1 = vv[4*j+1] * rmsV * g01.y * maskV;
+    const float nv2 = vv[4*j+2] * rmsV * g23.x * maskV;
+    const float nv3 = vv[4*j+3] * rmsV * g23.y * maskV;
+
+    half2 he01 = __halves2half2(__float2half((nu0 + nv0) * Z2_INV_SQRT2), __float2half((nu1 + nv1) * Z2_INV_SQRT2));
+    half2 he23 = __halves2half2(__float2half((nu2 + nv2) * Z2_INV_SQRT2), __float2half((nu3 + nv3) * Z2_INV_SQRT2));
+    half2 ho01 = __halves2half2(__float2half((nu0 - nv0) * Z2_INV_SQRT2), __float2half((nu1 - nv1) * Z2_INV_SQRT2));
+    half2 ho23 = __halves2half2(__float2half((nu2 - nv2) * Z2_INV_SQRT2), __float2half((nu3 - nv3) * Z2_INV_SQRT2));
+    uint2 we, wo;
+    we.x = *reinterpret_cast<uint32_t*>(&he01);
+    we.y = *reinterpret_cast<uint32_t*>(&he23);
+    wo.x = *reinterpret_cast<uint32_t*>(&ho01);
+    wo.y = *reinterpret_cast<uint32_t*>(&ho23);
+    oRowE[idx] = we;
+    oRowO[idx] = wo;
+  }
+#else
+  (void)trunk; (void)delta; (void)outEO; (void)gamma; (void)mask; (void)halfPositions; (void)epsilon;
+#endif
+}
+
+template<int DELTA_MODE>
+static void launchZ2RMSNormSplitNHWCMode(
+  half* trunk, const half* delta, half* outEO, const half* gamma, const half* mask,
+  int halfPositions, int cSize, float epsilon, cudaStream_t stream
+) {
+  const int threads = 256;  // 8 warps = 8 twin positions per block
+  const int blocks = (halfPositions + 7) / 8;
+  switch(cSize) {
+    case 128: z2RMSNormSplitNHWCHalfWarpKernel<128, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 256: z2RMSNormSplitNHWCHalfWarpKernel<256, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 384: z2RMSNormSplitNHWCHalfWarpKernel<384, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 512: z2RMSNormSplitNHWCHalfWarpKernel<512, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 640: z2RMSNormSplitNHWCHalfWarpKernel<640, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 768: z2RMSNormSplitNHWCHalfWarpKernel<768, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 896: z2RMSNormSplitNHWCHalfWarpKernel<896, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    case 1024: z2RMSNormSplitNHWCHalfWarpKernel<1024, DELTA_MODE><<<blocks, threads, 0, stream>>>(trunk, delta, outEO, gamma, mask, halfPositions, epsilon); break;
+    default: throw std::runtime_error("customCudaZ2RMSNormSplitNHWC: unsupported cSize " + std::to_string(cSize));
+  }
+}
+
+void customCudaZ2RMSNormSplitNHWC(
+  half* trunk, const half* deltaEO, const half* deltaUV, half* outEO,
+  const half* gamma, const half* mask,
+  int halfN, int xySize, int cSize, float epsilon, cudaStream_t stream
+) {
+  const int halfPositions = halfN * xySize;
+  if(halfPositions <= 0) return;
+  if(deltaEO != NULL)
+    launchZ2RMSNormSplitNHWCMode<1>(trunk, deltaEO, outEO, gamma, mask, halfPositions, cSize, epsilon, stream);
+  else if(deltaUV != NULL)
+    launchZ2RMSNormSplitNHWCMode<2>(trunk, deltaUV, outEO, gamma, mask, halfPositions, cSize, epsilon, stream);
+  else
+    launchZ2RMSNormSplitNHWCMode<0>(trunk, NULL, outEO, gamma, mask, halfPositions, cSize, epsilon, stream);
+}
+#endif  // KATAGO_GPU_CUDA
+
 template<typename T>
 __global__
 void z2ConcatTwinStreamsNHWCKernel(

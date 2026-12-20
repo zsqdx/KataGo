@@ -858,7 +858,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                             run_params = [entry[0] for entry in chunk[run_begin:run_end]]
                             run_updates = scaled[run_begin:run_end]
                             if chunk[run_begin][2]:
-                                run_updates = run_updates.mT
+                                run_updates = run_updates.mT.contiguous()
                             if len(run_params) > 1 and all(p.dtype == torch.float32 and p in self.weight_decay_floor_norms for p in run_params):
                                 self._decay_stacked_run_(run_params, run_updates, group["weight_decay"])
                                 for p, update in zip(run_params, run_updates.unbind(dim=0)):
@@ -872,7 +872,7 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
                         continue
                     for (p, _, was_transposed, state), update in zip(chunk, scaled.unbind(dim=0)):
                         if was_transposed:
-                            update = update.mT
+                            update = update.mT.contiguous()
                         apply_params.append(p)
                         apply_updates.append(update.reshape(p.shape))
                     continue

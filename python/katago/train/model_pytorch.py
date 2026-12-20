@@ -4679,9 +4679,36 @@ class Model(torch.nn.Module):
         b_orig = h_u.shape[0]
         h_uv = torch.cat((h_u, h_v), dim=1)
         h_vu = torch.cat((h_v, h_u), dim=1)
+        h_val = torch.cat((h_uv, h_vu), dim=0)
         mask_b = mask_2b[:b_orig]
         mask_sum_hw_b = mask_sum_hw_2b[:b_orig]
         mask_sum_b = 0.5 * mask_sum_2b
+
+        pol_pre = None
+        val_pre = None
+        if (
+            FUSED_HEAD_CONV1
+            and extra_outputs is None
+            and self.policy_head.conv1p.bias is None
+            and self.policy_head.conv1g.bias is None
+            and self.value_head.conv1.bias is None
+            and self.value_head.conv_futurepos.bias is None
+            and self.value_head.conv_seki.bias is None
+        ):
+            w_pol = torch.cat([self.policy_head.conv1p.weight, self.policy_head.conv1g.weight], dim=0)
+            c_p1 = self.policy_head.conv1p.weight.shape[0]
+            c_g1 = self.policy_head.conv1g.weight.shape[0]
+            pol_pre = torch.split(torch.nn.functional.conv2d(h_uv, w_pol), [c_p1, c_g1], dim=1)
+
+            w_val = torch.cat([
+                self.value_head.conv1.weight,
+                self.value_head.conv_futurepos.weight,
+                self.value_head.conv_seki.weight,
+            ], dim=0)
+            c_v1 = self.value_head.conv1.weight.shape[0]
+            c_fp = self.value_head.conv_futurepos.weight.shape[0]
+            c_sk = self.value_head.conv_seki.weight.shape[0]
+            val_pre = torch.split(torch.nn.functional.conv2d(h_val, w_val), [c_v1, c_fp, c_sk], dim=1)
 
         out_policy = self.policy_head(
             h_uv,
@@ -4689,14 +4716,16 @@ class Model(torch.nn.Module):
             mask_sum_hw=mask_sum_hw_b,
             mask_sum=mask_sum_b,
             extra_outputs=extra_outputs,
+            precomputed_conv1=pol_pre,
         )
         val_outputs_2b = self.value_head(
-            torch.cat((h_uv, h_vu), dim=0),
+            h_val,
             mask=mask_2b,
             mask_sum_hw=mask_sum_hw_2b,
             mask_sum=mask_sum_2b,
             input_global=input_global_2b_19,
             extra_outputs=extra_outputs,
+            precomputed_conv1=val_pre,
         )
         return (out_policy,) + combine_z2_value_outputs(val_outputs_2b)
 
