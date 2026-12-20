@@ -49,7 +49,7 @@ def _rmsnorm_fwd_kernel(
         x = x_lo.to(tl.float32)
 
     w = tl.load(W + offs_c, mask=offs_c < C, other=0.0).to(tl.float32)
-    rstd = tl.rsqrt(tl.sum(x * x, axis=1) * (1.0 / C) + EPS)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=1) * (1.0 / C) + tl.cast(EPS, tl.float32))
     y = x * rstd[:, None] * w[None, :]
     tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=mask)
 
@@ -80,7 +80,7 @@ def _rmsnorm_bwd_stage1_kernel(
 
         x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
         dy = tl.load(DY + offs, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_c + EPS)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_c + tl.cast(EPS, tl.float32))
         x_hat = x * rstd[:, None]
         dw_acc += tl.sum(dy * x_hat, axis=0)
 
@@ -143,7 +143,7 @@ def _rmsnorm_192_fwd_kernel(
     w0 = tl.load(W + c0).to(tl.float32)
     w1 = tl.load(W + 64 + c0).to(tl.float32)
     w2 = tl.load(W + 128 + c0).to(tl.float32)
-    rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + EPS)[:, None]
+    rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + tl.cast(EPS, tl.float32))[:, None]
     tl.store(Y + base + c0[None, :], (x0 * rstd * w0[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
     tl.store(Y + base + 64 + c0[None, :], (x1 * rstd * w1[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
     tl.store(Y + base + 128 + c0[None, :], (x2 * rstd * w2[None, :]).to(Y.dtype.element_ty), mask=mask_m[:, None])
@@ -181,7 +181,7 @@ def _rmsnorm_192_bwd_stage1_kernel(
         dy1 = tl.load(DY + base + 64 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
         dy2 = tl.load(DY + base + 128 + c0[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
 
-        rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + EPS)[:, None]
+        rstd = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, axis=1) * (1.0 / 192.0) + tl.cast(EPS, tl.float32))[:, None]
         xh0, xh1, xh2 = x0 * rstd, x1 * rstd, x2 * rstd
         dw0 += tl.sum(dy0 * xh0, axis=0)
         dw1 += tl.sum(dy1 * xh1, axis=0)

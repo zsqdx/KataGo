@@ -426,14 +426,8 @@ def make_training_metrics_fn(metrics_obj, no_compile: bool, model_norms_only_at_
     return torch.compile(metrics_obj.metrics_dict_batchwise, mode=get_compile_mode(), dynamic=False)
 
 
-def clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size):
-    """Clip gradients by global norm and record gnorm metrics.
-
-    With KATAGO_DEFER_GNORM_SYNC=1 the gnorm stays a tensor here so the CPU can
-    enqueue the optimizer step without waiting for backward to finish.
-    The conversion to float (and the finite-ness filtering) happens in detensorify_metrics at end of batch.
-    """
-    gnorm_tensor = torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), gnorm_cap).detach()
+def record_gnorm_metrics(gnorm_tensor, gnorm_cap, metrics, batch_size):
+    """Record clipped gradient norm metrics from a detached scalar gnorm tensor."""
     if env_flag("KATAGO_DEFER_GNORM_SYNC", default=True):
         metrics["gnorm_batch"] = gnorm_tensor
         metrics["exgnorm_sum"] = torch.clamp(gnorm_tensor - gnorm_cap, min=0.0) * batch_size
@@ -443,6 +437,36 @@ def clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size):
             metrics["gnorm_batch"] = gnorm
             exgnorm = max(0.0, gnorm - gnorm_cap)
             metrics["exgnorm_sum"] = exgnorm * batch_size
+
+
+def clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size):
+    """Clip gradients by global norm and record gnorm metrics.
+
+    With KATAGO_DEFER_GNORM_SYNC=1 the gnorm stays a tensor here so the CPU can
+    enqueue the optimizer step without waiting for backward to finish.
+    The conversion to float (and the finite-ness filtering) happens in detensorify_metrics at end of batch.
+    """
+    gnorm_tensor = torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), gnorm_cap).detach()
+    record_gnorm_metrics(gnorm_tensor, gnorm_cap, metrics, batch_size)
+
+
+def unscale_and_clip_gradients_and_record(scaler, optimizer, ddp_model, gnorm_cap, metrics, batch_size):
+    """Fused GradScaler unscale + deterministic global L2 clip + metric recording (with exact fallback)."""
+    gnorm_tensor = None
+    if scaler is not None and scaler.is_enabled():
+        try:
+            from .hopper_z2_sys import fused_unscale_and_clip_with_scaler
+            gnorm_tensor = fused_unscale_and_clip_with_scaler(
+                scaler, optimizer, gnorm_cap, model_params=list(ddp_model.parameters())
+            )
+        except Exception:
+            gnorm_tensor = None
+    if gnorm_tensor is not None:
+        record_gnorm_metrics(gnorm_tensor, gnorm_cap, metrics, batch_size)
+        return
+    if scaler is not None:
+        scaler.unscale_(optimizer)
+    clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size)
 
 
 class StepNormTracker:

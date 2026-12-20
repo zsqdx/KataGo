@@ -511,7 +511,7 @@ def _rope_qkn_fwd_kernel(
         v_off = o_base * DV + offs_s[:, None] * DV + offs_dv[None, :]
 
     x = tl.load(x_base + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
-    n = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
+    n = tl.rsqrt(tl.sum(x * x, axis=1) / D + tl.cast(EPS, tl.float32))
     x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
     y = tl.reshape(tl.join(x0 * c - x1 * sn, x0 * sn + x1 * c), (BLOCK_S, D))
     y = y * n[:, None] * qw[None, :]
@@ -521,7 +521,7 @@ def _rope_qkn_fwd_kernel(
         tl.store(QN2 + n_off, tl.sum(y * y, axis=1), mask=n_ok)
 
     x = tl.load(x_base + H * D + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
-    n = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
+    n = tl.rsqrt(tl.sum(x * x, axis=1) / D + tl.cast(EPS, tl.float32))
     x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
     y = tl.reshape(tl.join(x0 * c - x1 * sn, x0 * sn + x1 * c), (BLOCK_S, D))
     y = y * n[:, None] * kw[None, :]
@@ -601,7 +601,7 @@ def _rope_qkn_bwd_kernel(
         # d/dr = n * (g*w) - n^3 * r * mean(g*w*r), d/dw = sum(g * r * n).
         g = tl.load(gq_base + gq_off, mask=m_sd, other=0.0).to(tl.float32)
         x = tl.load(x_base + h * D + x_off, mask=m_sd, other=0.0).to(tl.float32)
-        n = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) / D + tl.cast(EPS, tl.float32))
         x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
         r0 = x0 * c - x1 * sn
         r1 = x0 * sn + x1 * c
@@ -622,7 +622,7 @@ def _rope_qkn_bwd_kernel(
         # K (columns offset by H*D)
         g = tl.load(gk_base + gk_off, mask=m_sd, other=0.0).to(tl.float32)
         x = tl.load(x_base + H * D + h * D + x_off, mask=m_sd, other=0.0).to(tl.float32)
-        n = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) / D + tl.cast(EPS, tl.float32))
         x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
         r0 = x0 * c - x1 * sn
         r1 = x0 * sn + x1 * c
@@ -800,7 +800,7 @@ def _rope_qkn_bwd_packed_kernel(
         # Q
         g = tl.load(gq_base + offs_s[:, None] * gq_ss + offs_d[None, :], mask=mask_sd, other=0.0).to(tl.float32)
         x = tl.load(QKV + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
-        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + EPS)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + tl.cast(EPS, tl.float32))
         x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
         g0, g1 = tl.split(tl.reshape(g, (BLOCK_S, P, 2)))
         r0 = x0 * c - x1 * sn
@@ -825,7 +825,7 @@ def _rope_qkn_bwd_packed_kernel(
         # K
         g = tl.load(gk_base + offs_s[:, None] * gk_ss + offs_d[None, :], mask=mask_sd, other=0.0).to(tl.float32)
         x = tl.load(QKV + H * D + h * D + x_off, mask=mask_sd, other=0.0).to(tl.float32)
-        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + EPS)
+        n = tl.rsqrt(tl.sum(x * x, axis=1) * inv_d + tl.cast(EPS, tl.float32))
         x0, x1 = tl.split(tl.reshape(x, (BLOCK_S, P, 2)))
         g0, g1 = tl.split(tl.reshape(g, (BLOCK_S, P, 2)))
         r0 = x0 * c - x1 * sn

@@ -47,7 +47,7 @@ def _fwd_step(q, K, V, base, offs_n, offs_d, kvalid, m_i, l_i, acc, scale_log2, 
               IEEE: tl.constexpr):
     k = tl.load(K + base + offs_n[:, None] * D + offs_d[None, :], mask=(offs_n < S)[:, None], other=0.0)
     v = tl.load(V + base + offs_n[:, None] * D + offs_d[None, :], mask=(offs_n < S)[:, None], other=0.0)
-    s = _dot(q, tl.trans(k), IEEE) * scale_log2
+    s = _dot(q, tl.trans(k), IEEE) * tl.cast(scale_log2, tl.float32)
     s = tl.where(kvalid[None, :], s, float("-inf"))
     m_new = tl.maximum(m_i, tl.max(s, axis=1))
     # While a row has seen no valid key, m_new is -inf. Subtracting 0 instead keeps alpha and p at 0 rather than NaN.
@@ -56,7 +56,7 @@ def _fwd_step(q, K, V, base, offs_n, offs_d, kvalid, m_i, l_i, acc, scale_log2, 
     p = tl.exp2(s - m_sub[:, None])
     l_i = l_i * alpha + tl.sum(p, axis=1)
     acc = acc * alpha[:, None] + _dot(p.to(v.dtype), v, IEEE)
-    return m_new, l_i, acc
+    return m_new.to(tl.float32), l_i.to(tl.float32), acc.to(tl.float32)
 
 
 @triton.jit
@@ -124,10 +124,10 @@ def _attn_bwd_kernel(Q, K, V, DO, LSE, DELTA, KM, DQ32, DK, DV, scale, scale_log
             do = tl.load(DO + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0)
             lse = tl.load(LSE + bh.to(tl.int64) * S + offs_m, mask=mask_m, other=0.0)
             delta = tl.load(DELTA + bh.to(tl.int64) * S + offs_m, mask=mask_m, other=0.0)
-            p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
+            p = tl.exp2(tl.dot(q, tl.trans(k)) * tl.cast(scale_log2, tl.float32) - lse[:, None])
             p = tl.where(kvalid[None, :] & mask_m[:, None], p, 0.0)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * tl.cast(scale, tl.float32)
             ds_lo = ds.to(q.dtype)
             dk += tl.dot(tl.trans(ds_lo), q)
             tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], tl.dot(ds_lo, k),
@@ -294,10 +294,10 @@ def _varlen_bwd_kernel(Q, K, V, DO, LSE, DELTA, CU, DQ32, DK, DV, scale, scale_l
             do = tl.load(DO + base + offs_m[:, None] * D + offs_d[None, :], mask=mask_m[:, None], other=0.0)
             lse = tl.load(LSE + row_base + offs_m, mask=mask_m, other=0.0)
             delta = tl.load(DELTA + row_base + offs_m, mask=mask_m, other=0.0)
-            p = tl.exp2(_dot(q, tl.trans(k), IEEE) * scale_log2 - lse[:, None])
+            p = tl.exp2(_dot(q, tl.trans(k), IEEE) * tl.cast(scale_log2, tl.float32) - lse[:, None])
             p = tl.where(mask_n[None, :] & mask_m[:, None], p, 0.0)
             dv += _dot(tl.trans(p.to(do.dtype)), do, IEEE)
-            ds = p * (_dot(do, tl.trans(v), IEEE) - delta[:, None]) * scale
+            ds = p * (_dot(do, tl.trans(v), IEEE) - delta[:, None]) * tl.cast(scale, tl.float32)
             ds_lo = ds.to(q.dtype)
             dk += _dot(tl.trans(ds_lo), q, IEEE)
             tl.atomic_add(DQ32 + base + offs_m[:, None] * D + offs_d[None, :], _dot(ds_lo, k, IEEE),
@@ -334,12 +334,12 @@ def _varlen_fwd_tma_kernel(
             n0 = nb * BLOCK_N
             k = k_desc.load([row_base + n0, 0])
             v = v_desc.load([row_base + n0, 0])
-            s = tl.dot(q, tl.trans(k)) * scale_log2
-            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            s = tl.dot(q, tl.trans(k)) * tl.cast(scale_log2, tl.float32)
+            m_new = tl.maximum(m_i, tl.max(s, axis=1)).to(tl.float32)
             alpha = tl.exp2(m_i - m_new)
             p = tl.exp2(s - m_new[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            l_i = (l_i * alpha + tl.sum(p, axis=1)).to(tl.float32)
+            acc = (acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)).to(tl.float32)
             m_i = m_new
 
         n0 = full_n * BLOCK_N
@@ -348,14 +348,14 @@ def _varlen_fwd_tma_kernel(
             mask_n = offs_n < seq_len
             k = tl.where(mask_n[:, None], k_desc.load([row_base + n0, 0]), 0.0)
             v = tl.where(mask_n[:, None], v_desc.load([row_base + n0, 0]), 0.0)
-            s = tl.dot(q, tl.trans(k)) * scale_log2
+            s = tl.dot(q, tl.trans(k)) * tl.cast(scale_log2, tl.float32)
             s = tl.where(mask_n[None, :], s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1)).to(tl.float32)
             m_sub = tl.where(m_new == float("-inf"), 0.0, m_new)
             alpha = tl.exp2(m_i - m_sub)
             p = tl.exp2(s - m_sub[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            l_i = (l_i * alpha + tl.sum(p, axis=1)).to(tl.float32)
+            acc = (acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)).to(tl.float32)
             m_i = m_new
 
         o = acc / l_i[:, None]
@@ -395,8 +395,8 @@ def _varlen_bwd_dq_tma_kernel(
             n0 = nb * BLOCK_N
             k = k_desc.load([row_base + n0, 0])
             v = v_desc.load([row_base + n0, 0])
-            p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
+            p = tl.exp2(tl.dot(q, tl.trans(k)) * tl.cast(scale_log2, tl.float32) - lse[:, None])
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * tl.cast(scale, tl.float32)
             dq = tl.dot(ds.to(k.dtype), k, dq)
 
         n0 = full_n * BLOCK_N
@@ -405,9 +405,9 @@ def _varlen_bwd_dq_tma_kernel(
             mask_n = offs_n < seq_len
             k = tl.where(mask_n[:, None], k_desc.load([row_base + n0, 0]), 0.0)
             v = tl.where(mask_n[:, None], v_desc.load([row_base + n0, 0]), 0.0)
-            p = tl.exp2(tl.dot(q, tl.trans(k)) * scale_log2 - lse[:, None])
+            p = tl.exp2(tl.dot(q, tl.trans(k)) * tl.cast(scale_log2, tl.float32) - lse[:, None])
             p = tl.where(mask_m[:, None] & mask_n[None, :], p, 0.0)
-            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * scale
+            ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None]) * tl.cast(scale, tl.float32)
             dq = tl.dot(ds.to(k.dtype), k, dq)
 
         tl.store(DQ + base + offs_m[:, None] * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=mask_m[:, None])
@@ -444,9 +444,9 @@ def _varlen_bwd_dkv_tma_kernel(
             do = do_desc.load([row_base + m0, 0])
             lse = tl.load(LSE + row_base64 + m0 + tl.arange(0, BLOCK_M))
             delta = tl.load(DELTA + row_base64 + m0 + tl.arange(0, BLOCK_M))
-            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
+            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * tl.cast(scale_log2, tl.float32) - lse[None, :])
             dv = tl.dot(p_t.to(do.dtype), do, dv)
-            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * scale
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * tl.cast(scale, tl.float32)
             dk = tl.dot(ds_t.to(q.dtype), q, dk)
 
         m0 = full_m * BLOCK_M
@@ -457,10 +457,10 @@ def _varlen_bwd_dkv_tma_kernel(
             do = tl.where(mask_m[:, None], do_desc.load([row_base + m0, 0]), 0.0)
             lse = tl.load(LSE + row_base64 + offs_m, mask=mask_m, other=0.0)
             delta = tl.load(DELTA + row_base64 + offs_m, mask=mask_m, other=0.0)
-            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * scale_log2 - lse[None, :])
+            p_t = tl.exp2(tl.dot(k, tl.trans(q)) * tl.cast(scale_log2, tl.float32) - lse[None, :])
             p_t = tl.where(mask_n[:, None] & mask_m[None, :], p_t, 0.0)
             dv = tl.dot(p_t.to(do.dtype), do, dv)
-            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * scale
+            ds_t = p_t * (tl.dot(v, tl.trans(do)) - delta[None, :]) * tl.cast(scale, tl.float32)
             dk = tl.dot(ds_t.to(q.dtype), q, dk)
 
         tl.store(DK + base + offs_n[:, None] * D + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=mask_n[:, None])

@@ -248,6 +248,8 @@ class BiasMask(torch.nn.Module):
 
     def set_scale(self, scale: Optional[float]):
         self.scale = scale
+        if scale is not None:
+            self._scale_tensor.fill_(float(scale))
 
     def add_reg_dict(self, reg_dict:Dict[str,List]):
         if self.is_after_batchnorm:
@@ -395,6 +397,7 @@ class NormMask(torch.nn.Module):
         self.c_in = c_in
 
         self.scale = None
+        self.register_buffer("_scale_tensor", torch.ones((), dtype=torch.float32), persistent=False)
         self.gamma = None
         if self.norm_kind == "bnorm" or (self.norm_kind == "fixscaleonenorm" and self.is_last_batchnorm):
             self.is_using_batchnorm = True
@@ -453,6 +456,8 @@ class NormMask(torch.nn.Module):
 
     def set_scale(self, scale: Optional[float]):
         self.scale = scale
+        if scale is not None:
+            self._scale_tensor.fill_(float(scale))
 
     def add_reg_dict(self, reg_dict:Dict[str,List]):
         if self.is_last_batchnorm:
@@ -4673,28 +4678,64 @@ class Model(torch.nn.Module):
     # is built between units.
 
     def _forward_z2_heads(self, out_2b, input_global_2b_19, mask_2b, mask_sum_hw_2b, mask_sum_2b, extra_outputs):
+        from .hopper_z2_sys import can_use_z2_head_hadamard, z2_head_conv1_hadamard
         from .z2_equivariant import combine_z2_value_outputs
 
-        h_u, h_v = out_2b.chunk(2, dim=0)
-        b_orig = h_u.shape[0]
-        h_uv = torch.cat((h_u, h_v), dim=1)
-        h_vu = torch.cat((h_v, h_u), dim=1)
-        h_val = torch.cat((h_uv, h_vu), dim=0)
+        b_orig = out_2b.shape[0] // 2
         mask_b = mask_2b[:b_orig]
         mask_sum_hw_b = mask_sum_hw_2b[:b_orig]
         mask_sum_b = 0.5 * mask_sum_2b
 
-        pol_pre = None
-        val_pre = None
-        if (
-            FUSED_HEAD_CONV1
-            and extra_outputs is None
+        no_head_bias = (
+            extra_outputs is None
             and self.policy_head.conv1p.bias is None
             and self.policy_head.conv1g.bias is None
             and self.value_head.conv1.bias is None
             and self.value_head.conv_futurepos.bias is None
             and self.value_head.conv_seki.bias is None
-        ):
+        )
+        if no_head_bias and can_use_z2_head_hadamard(out_2b):
+            w_pol = torch.cat([self.policy_head.conv1p.weight, self.policy_head.conv1g.weight], dim=0)
+            w_val = torch.cat([
+                self.value_head.conv1.weight,
+                self.value_head.conv_futurepos.weight,
+                self.value_head.conv_seki.weight,
+            ], dim=0)
+            out_pol_all, out_val_all = z2_head_conv1_hadamard(out_2b, w_pol, w_val)
+            c_p1 = self.policy_head.conv1p.weight.shape[0]
+            c_g1 = self.policy_head.conv1g.weight.shape[0]
+            pol_pre = torch.split(out_pol_all, [c_p1, c_g1], dim=1)
+            c_v1 = self.value_head.conv1.weight.shape[0]
+            c_fp = self.value_head.conv_futurepos.weight.shape[0]
+            c_sk = self.value_head.conv_seki.weight.shape[0]
+            val_pre = torch.split(out_val_all, [c_v1, c_fp, c_sk], dim=1)
+            out_policy = self.policy_head(
+                out_2b[:b_orig],
+                mask=mask_b,
+                mask_sum_hw=mask_sum_hw_b,
+                mask_sum=mask_sum_b,
+                extra_outputs=extra_outputs,
+                precomputed_conv1=pol_pre,
+            )
+            val_outputs_2b = self.value_head(
+                out_2b,
+                mask=mask_2b,
+                mask_sum_hw=mask_sum_hw_2b,
+                mask_sum=mask_sum_2b,
+                input_global=input_global_2b_19,
+                extra_outputs=extra_outputs,
+                precomputed_conv1=val_pre,
+            )
+            return (out_policy,) + combine_z2_value_outputs(val_outputs_2b)
+
+        h_u, h_v = out_2b.chunk(2, dim=0)
+        h_uv = torch.cat((h_u, h_v), dim=1)
+        h_vu = torch.cat((h_v, h_u), dim=1)
+        h_val = torch.cat((h_uv, h_vu), dim=0)
+
+        pol_pre = None
+        val_pre = None
+        if FUSED_HEAD_CONV1 and no_head_bias:
             w_pol = torch.cat([self.policy_head.conv1p.weight, self.policy_head.conv1g.weight], dim=0)
             c_p1 = self.policy_head.conv1p.weight.shape[0]
             c_g1 = self.policy_head.conv1g.weight.shape[0]
@@ -4824,18 +4865,29 @@ class Model(torch.nn.Module):
                 block_shared_data[BOARD_KEYMASK] = (mask.reshape(mask.shape[0], -1) > 0.5).to(torch.int8)
             block_mask = mask.view(batch_size, orig_H * orig_W, 1) if self.transformer_seq_layout else mask
         residual = None
+        all_ubs = [] if self.attn_logit_penalty_cap is not None else None
         for block in self.blocks:
+            if all_ubs is not None:
+                # Reset per-block ubs list so Dynamo sees len(ubs)==0 for every block
+                # instead of recompiling once per block for len(ubs) in {0, 3, 6, ...}.
+                block_shared_data[ATTN_LOGIT_UB]["ubs"] = []
             if packed_index is not None and residual is not None:
                 torch._dynamo.maybe_mark_dynamic(residual, 1)
             out, residual = self._per_block_trunk_unit(
                 block, out, residual, block_mask, mask_sum_hw, mask_sum, block_shared_data,
             )
+            if all_ubs is not None:
+                all_ubs.extend(block_shared_data[ATTN_LOGIT_UB]["ubs"])
         if packed_index is not None:
-            out = out + residual
+            if residual is not None and residual.shape[0] == 2 and out.shape[0] == 1:
+                from .fused_z2_rmsnorm import fused_z2_add_merge_eo
+                out = fused_z2_add_merge_eo(out, residual)
+            elif residual is not None:
+                out = out + residual
             residual = None
             out = out.new_zeros((batch_size * orig_H * orig_W, out.shape[2])).index_copy(0, packed_index, out[0])
             out = out.view(batch_size, orig_H * orig_W, -1)
-        ub_list = block_shared_data[ATTN_LOGIT_UB]["ubs"] if self.attn_logit_penalty_cap is not None else None
+        ub_list = all_ubs
         return self._per_block_finish(out, residual, input_global_head, mask, mask_sum_hw, mask_sum, orig_H, orig_W, ub_list)
 
     def _per_block_embed(self, input_spatial, input_global):
@@ -4860,6 +4912,9 @@ class Model(torch.nn.Module):
         return out, mask, mask_sum_hw, mask_sum, input_global_head
 
     def _per_block_trunk_unit(self, block, out, residual_in, mask, mask_sum_hw, mask_sum, block_shared_data):
+        from .z2_equivariant import Z2NestedBottleneckTransformerBlock
+        if isinstance(block, Z2NestedBottleneckTransformerBlock) and block._can_fuse_z2(out, None, block_shared_data):
+            return block.forward_fused_z2_outer(out, residual_in, block_shared_data)
         if residual_in is not None:
             out = out + residual_in
         residual = block(out, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum, extra_outputs=None, block_shared_data=block_shared_data)

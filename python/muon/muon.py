@@ -651,6 +651,21 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         The parameters are processed in chunks so that the fp32 scaled updates of only one chunk are
         alive at a time (the same elementwise ops in the same order, so the result is unchanged).
         """
+        if len(params) > 0 and params[0].is_cuda:
+            try:
+                from katago.train.hopper_z2_sys import try_muon_apply_sm90
+                scales = [
+                    float(self._update_scale((len(p), p.numel() // len(p)) if p.ndim == 4 else tuple(p.shape)))
+                    for p in params
+                ]
+                floors = [
+                    float(self.weight_decay_floor_norms.get(p, 0.0)) if p.dim() >= 2 else 0.0
+                    for p in params
+                ]
+                if try_muon_apply_sm90(params, updates, scales, floors, float(group["lr"]), float(group["weight_decay"])):
+                    return
+            except Exception:
+                pass
         if self._use_ptx_apply and len(params) > 0 and params[0].is_cuda:
             if self._ptx_apply_mod is False:
                 try:
@@ -906,6 +921,23 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
 
     def _step_muon_group(self, group, param_indices):
         if self.use_batched_muon_ns:
+            # On single-GPU CUDA with plain Muon / Aurora match_rms_adamw, route through
+            # deferred bf16 updates -> _apply_muon_updates so the single-launch sm_90a PTX
+            # floored-WD apply kernel handles both 1-GPU and 8-GPU identically.
+            params_list = group["params"]
+            use_deferred_ptx = (
+                not self.use_normuon
+                and group["adjust_lr_fn"] == "match_rms_adamw"
+                and len(params_list) > 0
+                and params_list[0].is_cuda
+                and _env_flag("KATAGO_MUON_APPLY_PTX", default=True)
+            )
+            if use_deferred_ptx:
+                deferred_updates = {}
+                self._step_muon_params_batched(group, param_indices, deferred_updates=deferred_updates)
+                chosen_params = [params_list[i] for i in param_indices]
+                self._apply_muon_updates(group, chosen_params, [deferred_updates[p] for p in chosen_params])
+                return
             self._step_muon_params_batched(group, param_indices)
         else:
             for param_index in param_indices:
@@ -949,6 +981,20 @@ class _MuonWithAuxAdamBase(torch.optim.Optimizer):
         wd = group["weight_decay"]
         for step, entries in entries_by_step.items():
             params, grads, exp_avgs, exp_avg_sqs = map(list, zip(*entries))
+            if len(params) > 0 and params[0].is_cuda:
+                try:
+                    from katago.train.hopper_z2_sys import try_aux_adam_sm90
+                    floors = [
+                        float(self.weight_decay_floor_norms.get(p, 0.0)) if p.dim() >= 2 else 0.0
+                        for p in params
+                    ]
+                    if try_aux_adam_sm90(
+                        params, grads, exp_avgs, exp_avg_sqs, floors,
+                        int(step), float(adam_lr), float(beta1), float(beta2), float(group["eps"]), float(wd),
+                    ):
+                        continue
+                except Exception:
+                    pass
             torch._foreach_lerp_(exp_avgs, grads, 1 - beta1)
             grads_sq = torch._foreach_mul(grads, grads)
             torch._foreach_lerp_(exp_avg_sqs, grads_sq, 1 - beta2)

@@ -30,6 +30,7 @@ import torch.nn
 import torch.nn.functional as F
 
 from . import modelconfigs
+from .fused_z2_swiglu import z2_bmm_linear, z2_bmm_linear_qkv
 from .trainloop_helpers import env_flag
 
 FUSED_Z2_KERNELS = env_flag("KATAGO_FUSED_Z2_KERNELS", default=True)
@@ -107,26 +108,8 @@ def z2_linear(
     return z2_merge_eo(out_e, out_o, split_dim)
 
 
-class _Z2BmmLinearFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, eo: torch.Tensor, w_eo: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(eo, w_eo)
-        return torch.bmm(eo, w_eo.transpose(1, 2))
-
-    @staticmethod
-    def backward(ctx, dy_eo: torch.Tensor):
-        eo, w_eo = ctx.saved_tensors
-        deo = torch.bmm(dy_eo, w_eo)
-        # Keep 2x aten::mm for dW so cuBLAS uses split-K over the large T dimension.
-        dw_e = torch.mm(dy_eo[0].t(), eo[0])
-        dw_o = torch.mm(dy_eo[1].t(), eo[1])
-        return deo, torch.stack((dw_e, dw_o), dim=0)
-
-
-def z2_bmm_linear(eo: torch.Tensor, w_e: torch.Tensor, w_o: torch.Tensor) -> torch.Tensor:
-    """Paired Z2 linear (2, T, K) -> (2, T, N): single bmm for fwd & dX, 2x split-K mm for dW."""
-    w_eo = torch.stack((w_e, w_o), dim=0).to(eo.dtype)
-    return _Z2BmmLinearFn.apply(eo, w_eo)
+# z2_bmm_linear & z2_bmm_linear_qkv are imported from .fused_z2_swiglu
+# (Hopper sm_90a fused pack-cast/unpack-cast + adaptive dW dispatch, with clean fallback).
 
 
 def combine_z2_value_outputs(
@@ -635,16 +618,23 @@ class Z2TransformerAttentionBlock(torch.nn.Module):
 
     def forward_fused_z2(
         self,
-        h_uv: torch.Tensor,
+        h_uv: Optional[torch.Tensor],
         res_eo: Optional[torch.Tensor],
         block_shared_data: Dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused Z2 packed-token forward: optional Hadamard-add + RMSNorm + split -> QKV -> RoPE+QKN -> Attn -> out_proj (returns res_eo)."""
+        """Fused Z2 packed-token forward: optional Hadamard-add/merge + RMSNorm + split -> QKV -> RoPE+QKN -> Attn -> out_proj (returns res_eo)."""
         from .board_attention import board_attention_varlen
-        from .fused_z2_rmsnorm import fused_z2_add_rmsnorm_split_fwd, fused_z2_rmsnorm_split_fwd
+        from .fused_z2_rmsnorm import (
+            fused_z2_add_rmsnorm_split_fwd,
+            fused_z2_merge_rmsnorm_split_fwd,
+            fused_z2_rmsnorm_split_fwd,
+        )
+        from .hopper_z2_attention import hopper_varlen_attention, is_hopper_attn_available
         from .model_pytorch import ATTN_LOGIT_UB, FUSED_QK_NORM, PACKED_TOKENS
 
-        if res_eo is None:
+        if h_uv is None:
+            eo, h_uv = fused_z2_merge_rmsnorm_split_fwd(res_eo, self.norm1.weight, float(self.norm1.eps))
+        elif res_eo is None:
             eo = fused_z2_rmsnorm_split_fwd(h_uv, self.norm1.weight, float(self.norm1.eps))
         else:
             eo, h_uv = fused_z2_add_rmsnorm_split_fwd(h_uv, res_eo, self.norm1.weight, float(self.norm1.eps))
@@ -654,9 +644,19 @@ class Z2TransformerAttentionBlock(torch.nn.Module):
         if ATTN_LOGIT_UB in block_shared_data:
             penalty_norm_batch = block_shared_data[ATTN_LOGIT_UB]["num_batch_items"]
 
-        w_qkv_e = torch.cat((self.q_proj_e.weight, self.k_proj_e.weight, self.v_proj_e.weight), dim=0)
-        w_qkv_o = torch.cat((self.q_proj_o.weight, self.k_proj_o.weight, self.v_proj_o.weight), dim=0)
-        qkv_eo = z2_bmm_linear(eo, w_qkv_e, w_qkv_o)
+        qkv_eo = z2_bmm_linear_qkv(
+            eo,
+            self.q_proj_e.weight, self.k_proj_e.weight, self.v_proj_e.weight,
+            self.q_proj_o.weight, self.k_proj_o.weight, self.v_proj_o.weight,
+        )
+
+        use_hopper_thd = (
+            self.use_qk_norm
+            and FUSED_QK_NORM
+            and is_hopper_attn_available(
+                eo.device, eo.dtype, self.q_head_dim, self.v_head_dim, packed.max_seqlen
+            )
+        )
 
         penalty_norms = None
         if self.use_qk_norm and FUSED_QK_NORM:
@@ -674,6 +674,7 @@ class Z2TransformerAttentionBlock(torch.nn.Module):
                 self.v_head_dim,
                 norm_batch=penalty_norm_batch,
                 pos=packed.pos,
+                layout="thd" if use_hopper_thd else "bhsd",
             )
             q, k, v = out[:3]
             if penalty_norm_batch > 0:
@@ -717,10 +718,16 @@ class Z2TransformerAttentionBlock(torch.nn.Module):
                 scale * torch.sqrt((ub_qnorm2.amax(dim=-1) * ub_knorm2.amax(dim=-1)).clamp(min=1.0))
             )
 
-        attn_output = board_attention_varlen(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
-        from .fused_z2_rope import z2_bhsd_to_eo
+        if use_hopper_thd:
+            from .fused_z2_rope import z2_thd_to_eo
 
-        a_eo = z2_bhsd_to_eo(attn_output)
+            attn_output = hopper_varlen_attention(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
+            a_eo = z2_thd_to_eo(attn_output)
+        else:
+            from .fused_z2_rope import z2_bhsd_to_eo
+
+            attn_output = board_attention_varlen(q, k, v, packed.cu_seqlens, packed.max_seqlen, scale)
+            a_eo = z2_bhsd_to_eo(attn_output)
         return h_uv, z2_bmm_linear(a_eo, self.out_proj_e.weight, self.out_proj_o.weight)
 
 
@@ -819,27 +826,32 @@ class Z2TransformerFFNBlock(torch.nn.Module):
 
     def forward_fused_z2(
         self,
-        h_uv: torch.Tensor,
+        h_uv: Optional[torch.Tensor],
         res_eo: Optional[torch.Tensor],
         block_shared_data: Dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused Z2 packed-token forward: Hadamard-add + RMSNorm + split -> fused_z2_swiglu -> down_proj (returns res_eo)."""
-        from .fused_z2_rmsnorm import fused_z2_add_rmsnorm_split_fwd, fused_z2_rmsnorm_split_fwd
+        """Fused Z2 packed-token forward: Hadamard-add/merge + RMSNorm + split -> fused_z2_swiglu -> down_proj (returns res_eo)."""
+        from .fused_z2_rmsnorm import (
+            fused_z2_add_rmsnorm_split_fwd,
+            fused_z2_merge_rmsnorm_split_fwd,
+            fused_z2_rmsnorm_split_fwd,
+        )
         from .fused_z2_swiglu import fused_z2_swiglu, is_supported_shape
 
-        if res_eo is None:
+        if h_uv is None:
+            eo, h_uv = fused_z2_merge_rmsnorm_split_fwd(res_eo, self.norm.weight, float(self.norm.eps))
+        elif res_eo is None:
             eo = fused_z2_rmsnorm_split_fwd(h_uv, self.norm.weight, float(self.norm.eps))
         else:
             eo, h_uv = fused_z2_add_rmsnorm_split_fwd(h_uv, res_eo, self.norm.weight, float(self.norm.eps))
 
         if self.use_swiglu and is_supported_shape(self.c_main, self.ffn_dim):
-            dtype = eo.dtype
             h_eo = fused_z2_swiglu(
                 eo,
-                self.ffn_linear1_e.weight.to(dtype),
-                self.ffn_linear_gate_e.weight.to(dtype),
-                self.ffn_linear1_o.weight.to(dtype),
-                self.ffn_linear_gate_o.weight.to(dtype),
+                self.ffn_linear1_e.weight,
+                self.ffn_linear_gate_e.weight,
+                self.ffn_linear1_o.weight,
+                self.ffn_linear_gate_o.weight,
             )
         elif self.use_swiglu:
             w13_e = torch.cat((self.ffn_linear1_e.weight, self.ffn_linear_gate_e.weight), dim=0)
@@ -959,22 +971,13 @@ class Z2NestedBottleneckTransformerBlock(torch.nn.Module):
             block.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
         self.normactconvq.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor,
-        mask_sum_hw: torch.Tensor,
-        mask_sum: float,
-        extra_outputs=None,
-        block_shared_data: Optional[Dict[str, Any]] = None,
-        residual_out: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    def _can_fuse_z2(self, x: torch.Tensor, extra_outputs, block_shared_data: Optional[Dict[str, Any]]) -> bool:
         from .model_pytorch import PACKED_TOKENS
 
         is_packed = block_shared_data is not None and PACKED_TOKENS in block_shared_data
         p_norm = self.normactconvp.norm
         q_norm = self.normactconvq.norm
-        can_fuse = (
+        return (
             FUSED_Z2_KERNELS
             and is_packed
             and extra_outputs is None
@@ -1003,35 +1006,61 @@ class Z2NestedBottleneckTransformerBlock(torch.nn.Module):
                 for b in self.blockstack
             )
         )
-        if can_fuse:
-            from .fused_z2_rmsnorm import (
-                fused_z2_add_fixscale_silu_split_fwd,
-                fused_z2_fixscale_silu_split_fwd,
-            )
 
-            p_eo = fused_z2_fixscale_silu_split_fwd(
-                x, p_norm.gamma, p_norm.beta, float(p_norm.scale), p_norm.gamma_weight_decay_center_1
-            )
-            wp_e = self.normactconvp.conv_e.weight.reshape(self.normactconvp.c_out, self.normactconvp.c_in)
-            wp_o = self.normactconvp.conv_o.weight.reshape(self.normactconvp.c_out, self.normactconvp.c_in)
-            p_out_eo = z2_bmm_linear(p_eo, wp_e, wp_o)
-            h_uv = torch.cat(
-                ((p_out_eo[0] + p_out_eo[1]) * _INV_SQRT2, (p_out_eo[0] - p_out_eo[1]) * _INV_SQRT2), dim=0
-            ).unsqueeze(0)
+    def forward_fused_z2_outer(
+        self,
+        x: torch.Tensor,
+        res_eo: Optional[torch.Tensor],
+        block_shared_data: Dict[str, Any],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from .fused_z2_rmsnorm import (
+            fused_z2_add_fixscale_silu_split_fwd_t,
+            fused_z2_fixscale_silu_split_fwd_t,
+        )
 
-            res_eo = None
-            for block in self.blockstack:
-                h_uv, res_eo = block.forward_fused_z2(h_uv, res_eo, block_shared_data)
-
-            q_eo, _ = fused_z2_add_fixscale_silu_split_fwd(
-                h_uv, res_eo, q_norm.gamma, q_norm.beta, float(q_norm.scale), q_norm.gamma_weight_decay_center_1
+        p_norm = self.normactconvp.norm
+        q_norm = self.normactconvq.norm
+        if res_eo is None:
+            p_eo = fused_z2_fixscale_silu_split_fwd_t(
+                x, p_norm.gamma, p_norm.beta, p_norm._scale_tensor, p_norm.gamma_weight_decay_center_1
             )
-            wq_e = self.normactconvq.conv_e.weight.reshape(self.normactconvq.c_out, self.normactconvq.c_in)
-            wq_o = self.normactconvq.conv_o.weight.reshape(self.normactconvq.c_out, self.normactconvq.c_in)
-            q_out_eo = z2_bmm_linear(q_eo, wq_e, wq_o)
-            return torch.cat(
-                ((q_out_eo[0] + q_out_eo[1]) * _INV_SQRT2, (q_out_eo[0] - q_out_eo[1]) * _INV_SQRT2), dim=0
-            ).unsqueeze(0)
+        else:
+            p_eo, x = fused_z2_add_fixscale_silu_split_fwd_t(
+                x, res_eo, p_norm.gamma, p_norm.beta, p_norm._scale_tensor, p_norm.gamma_weight_decay_center_1
+            )
+        wp_e = self.normactconvp.conv_e.weight.reshape(self.normactconvp.c_out, self.normactconvp.c_in)
+        wp_o = self.normactconvp.conv_o.weight.reshape(self.normactconvp.c_out, self.normactconvp.c_in)
+        p_out_eo = z2_bmm_linear(p_eo, wp_e, wp_o)
+
+        # Fuse p_out_eo Hadamard merge directly into blockstack[0]'s RMSNorm+Split (zero torch.cat).
+        h_uv = None
+        inner_res_eo = p_out_eo
+        for block in self.blockstack:
+            h_uv, inner_res_eo = block.forward_fused_z2(h_uv, inner_res_eo, block_shared_data)
+
+        q_eo, _ = fused_z2_add_fixscale_silu_split_fwd_t(
+            h_uv, inner_res_eo, q_norm.gamma, q_norm.beta, q_norm._scale_tensor, q_norm.gamma_weight_decay_center_1
+        )
+        wq_e = self.normactconvq.conv_e.weight.reshape(self.normactconvq.c_out, self.normactconvq.c_in)
+        wq_o = self.normactconvq.conv_o.weight.reshape(self.normactconvq.c_out, self.normactconvq.c_in)
+        q_out_eo = z2_bmm_linear(q_eo, wq_e, wq_o)
+        return x, q_out_eo
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        mask_sum_hw: torch.Tensor,
+        mask_sum: float,
+        extra_outputs=None,
+        block_shared_data: Optional[Dict[str, Any]] = None,
+        residual_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self._can_fuse_z2(x, extra_outputs, block_shared_data):
+            from .fused_z2_rmsnorm import fused_z2_merge_eo
+
+            _, q_out_eo = self.forward_fused_z2_outer(x, None, block_shared_data)
+            return fused_z2_merge_eo(q_out_eo)
 
         out = self.normactconvp(
             x, mask=mask, mask_sum_hw=mask_sum_hw, mask_sum=mask_sum,

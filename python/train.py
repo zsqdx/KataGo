@@ -1930,9 +1930,14 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     loss = loss + attn_logit_penalty_coeff * attn_pen_sum * world_size
 
                 # Reduce gradients across DDP
+                use_repvgg_lr = bool(model_config.get("use_repvgg_learning_rate", False))
+                defer_unscale_to_fused_clip = (
+                    scaler is not None and not gnorm_stats_debug and not use_repvgg_lr
+                )
                 if scaler is not None:
                     scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
+                    if not defer_unscale_to_fused_clip:
+                        scaler.unscale_(optimizer)
                 else:
                     loss.backward()
 
@@ -1953,7 +1958,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     for stat, value in stats.items():
                         metrics[stat] = value
 
-                if "use_repvgg_learning_rate" in model_config and model_config["use_repvgg_learning_rate"]:
+                if use_repvgg_lr:
                     gradscale_constant = torch.tensor([[1.0,1.0,1.0],[1.0,2.0,1.0],[1.0,1.0,1.0]],dtype=torch.float32,device=device,requires_grad=False).view(1,1,3,3)
                     for name, param in ddp_model.named_parameters():
                         if "normactconv" in name and ".conv.weight" in name and len(param.shape) == 4 and param.shape[2] == 3 and param.shape[3] == 3:
@@ -1962,7 +1967,12 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 # Loosen gradient clipping as we shift to smaller learning rates
                 gnorm_cap = gnorm_cap / math.sqrt(max(0.0000001,get_effective_lr_scale(train_state)))
 
-                trainloop_helpers.clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size)
+                if defer_unscale_to_fused_clip:
+                    trainloop_helpers.unscale_and_clip_gradients_and_record(
+                        scaler, optimizer, ddp_model, gnorm_cap, metrics, batch_size
+                    )
+                else:
+                    trainloop_helpers.clip_gradients_and_record(ddp_model, gnorm_cap, metrics, batch_size)
 
                 metrics["pslr_batch"] = lr_right_now
                 metrics["wdnormal_batch"] = normal_weight_decay_right_now
