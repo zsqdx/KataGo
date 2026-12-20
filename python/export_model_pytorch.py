@@ -21,6 +21,7 @@ from katago.train.model_pytorch import RMSNormMask
 
 from katago.train import modelconfigs
 from katago.train.model_pytorch import Model, ResBlock, NestedBottleneckResBlock, TransformerAttentionBlock, TransformerFFNBlock, NestedBottleneckTransformerBlock
+from katago.train.z2_equivariant import Z2NormActConv, Z2TransformerAttentionBlock, Z2TransformerFFNBlock, Z2NestedBottleneckTransformerBlock
 from katago.train.model_pytorch import compute_attn_logit_dataless_bounds
 from katago.train.load_model import load_model
 
@@ -183,7 +184,7 @@ def check_cuda_mma_pv_bound(model, ignore_limit):
     limit = 60000  # Leave room below FP16's 65504 for rounding in projection and accumulation.
     bounds = []
     for block in model.modules():
-        if not isinstance(block, TransformerAttentionBlock):
+        if not isinstance(block, (TransformerAttentionBlock, Z2TransformerAttentionBlock)):
             continue
         if block.q_head_dim != block.v_head_dim or block.q_head_dim not in (32, 64):
             continue
@@ -191,8 +192,17 @@ def check_cuda_mma_pv_bound(model, ignore_limit):
             continue
         # Before RMSNorm's learned scale, each token has L2 norm <= sqrt(C).
         # Fold gamma into each V projection row, then bound its dot product by Cauchy-Schwarz.
-        rows = block.v_proj.weight.double() * block.norm1.weight.double()
-        max_value = math.sqrt(block.c_main) * torch.linalg.vector_norm(rows, dim=1).max().item()
+        gamma = block.norm1.weight.double()
+        if isinstance(block, Z2TransformerAttentionBlock):
+            w_e = block.v_proj_e.weight.double()
+            w_o = block.v_proj_o.weight.double()
+            w_pos = 0.5 * (w_e + w_o) * gamma
+            w_neg = 0.5 * (w_e - w_o) * gamma
+            row_bound = torch.linalg.vector_norm(w_pos, dim=1) + torch.linalg.vector_norm(w_neg, dim=1)
+            max_value = math.sqrt(block.c_main) * row_bound.max().item()
+        else:
+            rows = block.v_proj.weight.double() * gamma
+            max_value = math.sqrt(block.c_main) * torch.linalg.vector_norm(rows, dim=1).max().item()
         bound = tile_size * max_value
         if not math.isfinite(bound):
             raise ValueError(f"Nonfinite PV tile bound for layer {block.name}. Check its V and RMSNorm weights.")
@@ -219,7 +229,7 @@ def check_qkn_fp16_scale_bound(model, ignore_limit):
     limit = 60000.0
     bounds = []
     for block in model.modules():
-        if not isinstance(block, TransformerAttentionBlock) or not block.use_qk_norm:
+        if not isinstance(block, (TransformerAttentionBlock, Z2TransformerAttentionBlock)) or not block.use_qk_norm:
             continue
         if not (torch.isfinite(block.q_norm.weight).all() and torch.isfinite(block.k_norm.weight).all()):
             raise ValueError(f"Nonfinite QK-Norm weights for layer {block.name}.")
@@ -405,6 +415,9 @@ def main(args):
         elif model_config.get("exclude_territory_adjacent_to_atari"):
             logging.warn("Autoupgrading v15 or v16 model to v17 due to exclude_territory_adjacent_to_atari")
             version = 17
+        elif model.color_equivariant_z2:
+            logging.warn("Autoupgrading v15 or v16 model to v17 due to color_equivariant_z2")
+            version = 17
 
     if model_config.get("always_compute_pass_alive_under_suicide_rules") and version < 17:
         raise Exception(
@@ -415,6 +428,11 @@ def main(args):
         raise Exception(
             "exclude_territory_adjacent_to_atari is set but model would be exported as version "
             + str(version) + " < 17, which can technically represent it but we're not outputting in practice"
+        )
+    if model.color_equivariant_z2 and version < 17:
+        raise Exception(
+            "color_equivariant_z2 is set but model would be exported as version "
+            + str(version) + " < 17"
         )
 
     writeln(model_name)
@@ -719,6 +737,66 @@ def main(args):
             write_matmul(name+".ffn_linear_gate", block.ffn_linear_gate.weight)
         write_matmul(name+".ffn_linear2", block.ffn_linear2.weight)
 
+    def write_z2_normactconv(name, normactconv):
+        write_bn(name+".norm", normactconv.norm)
+        write_activation(name+".act", normactconv.act)
+        write_conv(name+".conv_e", normactconv.conv_e)
+        write_conv(name+".conv_o", normactconv.conv_o)
+
+    def write_z2_transformer_attention_block(name, block):
+        use_qk_norm = bool(getattr(block, 'use_qk_norm', False))
+        writeln("z2_transformer_attention_qkn_block" if use_qk_norm else "z2_transformer_attention_block")
+        writeln(name)
+        writeln(block.num_heads)
+        writeln(block.num_kv_heads)
+        writeln(block.q_head_dim)
+        writeln(block.v_head_dim)
+        writeln(1 if block.use_rope else 0)
+        writeln(1 if block.learnable_rope else 0)
+
+        write_transformer_norm(name+".norm1", block.norm1)
+        write_matmul(name+".q_proj_e", block.q_proj_e.weight)
+        write_matmul(name+".k_proj_e", block.k_proj_e.weight)
+        write_matmul(name+".v_proj_e", block.v_proj_e.weight)
+        write_matmul(name+".out_proj_e", block.out_proj_e.weight)
+        write_matmul(name+".q_proj_o", block.q_proj_o.weight)
+        write_matmul(name+".k_proj_o", block.k_proj_o.weight)
+        write_matmul(name+".v_proj_o", block.v_proj_o.weight)
+        write_matmul(name+".out_proj_o", block.out_proj_o.weight)
+
+        if block.use_rope:
+            if block.learnable_rope:
+                writeln(name+".rope_freqs")
+                freqs = block.rope_freqs.detach()
+                writeln(freqs.shape[0])
+                writeln(freqs.shape[1])
+                writeln(freqs.shape[2])
+                write_weights(freqs)
+            else:
+                writeln(name+".rope_theta")
+                writeln(block.rope_theta)
+
+        if use_qk_norm:
+            write_transformer_norm(name+".q_norm", block.q_norm)
+            write_transformer_norm(name+".k_norm", block.k_norm)
+
+    def write_z2_transformer_ffn_block(name, block):
+        writeln("z2_transformer_ffn_block")
+        writeln(name)
+        writeln(block.c_main)
+        writeln(block.ffn_dim)
+        writeln(1 if block.use_swiglu else 0)
+
+        write_transformer_norm(name+".norm", block.norm)
+        write_matmul(name+".ffn_linear1_e", block.ffn_linear1_e.weight)
+        if block.use_swiglu:
+            write_matmul(name+".ffn_linear_gate_e", block.ffn_linear_gate_e.weight)
+        write_matmul(name+".ffn_linear2_e", block.ffn_linear2_e.weight)
+        write_matmul(name+".ffn_linear1_o", block.ffn_linear1_o.weight)
+        if block.use_swiglu:
+            write_matmul(name+".ffn_linear_gate_o", block.ffn_linear_gate_o.weight)
+        write_matmul(name+".ffn_linear2_o", block.ffn_linear2_o.weight)
+
     def write_block(name,block):
         if isinstance(block,ResBlock) and block.normactconv1.c_gpool is None:
             assert block.normactconv2.c_gpool is None
@@ -754,6 +832,19 @@ def main(args):
             for i,subblock in enumerate(block.blockstack):
                 write_block(name+".blockstack."+str(i), subblock)
             write_normactconv(name+".normactconvq", block.normactconvq)
+        elif isinstance(block,Z2TransformerAttentionBlock):
+            write_z2_transformer_attention_block(name, block)
+        elif isinstance(block,Z2TransformerFFNBlock):
+            write_z2_transformer_ffn_block(name, block)
+        elif isinstance(block,Z2NestedBottleneckTransformerBlock):
+            writeln("z2_nested_bottleneck_block")
+            writeln(name)
+            writeln(2 * block.internal_length)
+            assert len(block.blockstack) == 2 * block.internal_length
+            write_z2_normactconv(name+".normactconvp", block.normactconvp)
+            for i,subblock in enumerate(block.blockstack):
+                write_block(name+".blockstack."+str(i), subblock)
+            write_z2_normactconv(name+".normactconvq", block.normactconvq)
         else:
             assert False, f"This kind of block is not supported for export right now: {type(block)}"
 
@@ -797,8 +888,9 @@ def main(args):
             else:
                 trunk_norm_kind = 0
             writeln(trunk_norm_kind)
+            # Trunk option B: 1 = Z2 color-equivariant twin-stream trunk
+            writeln(1 if model.color_equivariant_z2 else 0)
             # Write some dummy placeholders for future features
-            writeln(0)
             writeln(0)
             writeln(0)
             writeln(0)

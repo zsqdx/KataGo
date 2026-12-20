@@ -3104,6 +3104,8 @@ struct Trunk {
     paddedNNXYLen(handle->paddedNNXYLen),
     blocks(handle,desc->blocks,desc->numBlocks,desc->trunkNumChannels,nnX,nnY,useFP16)
   {
+    if(desc->colorEquivariantZ2)
+      throw StringError(desc->name + ": Z2 color-equivariant models are not yet supported in OpenCL backend");
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,trunkNumChannels);
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,midNumChannels);
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,regularNumChannels);

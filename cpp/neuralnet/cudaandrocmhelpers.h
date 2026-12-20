@@ -238,4 +238,55 @@ void customCudaSpatialRMSNormNCHW(
   int nSize, int cSize, int xySize, float epsilon, int activation, float* sumSqBuf, cudaStream_t stream
 );
 
+//==============================================================================================
+// Z2 color-equivariant twin-stream support kernels
+//==============================================================================================
+
+// Build paired twin-stream inputs (u, v) stacked along batch [2*batchSize, ...] from standard V7 inputs.
+// Spatial layout matches inputsUseNHWC; global is always [batchSize, numGlobalChannels] -> [2*batchSize, numGlobalChannels+1].
+void customCudaBuildZ2TwinInputs(
+  const float* inSpatial, const float* inGlobal,
+  float* outSpatial2B, float* outGlobal2B,
+  int batchSize, int numSpatialChannels, int xySize, int numGlobalChannels, bool inputsUseNHWC, cudaStream_t stream
+);
+void customCudaBuildZ2TwinInputs(
+  const half* inSpatial, const half* inGlobal,
+  half* outSpatial2B, half* outGlobal2B,
+  int batchSize, int numSpatialChannels, int xySize, int numGlobalChannels, bool inputsUseNHWC, cudaStream_t stream
+);
+
+// Orthogonal 2x2 Hadamard transform H2 = (1/sqrt(2)) [[1, 1], [1, -1]] in-place between first half and second half.
+void customCudaZ2HadamardInplace(float* buf, size_t halfElems, cudaStream_t stream);
+void customCudaZ2HadamardInplace(half* buf, size_t halfElems, cudaStream_t stream);
+
+// Fused H2 merge + residual add: trunk[i] += (eo[i] + eo[i+half])/sqrt(2), trunk[i+half] += (eo[i] - eo[i+half])/sqrt(2).
+void customCudaZ2HadamardAddInplace(float* trunk, const float* eo, size_t halfElems, cudaStream_t stream);
+void customCudaZ2HadamardAddInplace(half* trunk, const half* eo, size_t halfElems, cudaStream_t stream);
+
+// Fused H2 merge -> SwiGLU -> H2 split for Z2 FFN:
+// inX13EO: [2*halfTokens, 2*ffnChannels] = [[x1_e, xg_e]; [x1_o, xg_o]]
+// outActEO: [2*halfTokens, ffnChannels] = [h_e; h_o]
+void customCudaZ2HadamardSwiGLU(
+  const float* inX13EO, float* outActEO, int halfTokens, int ffnChannels, cudaStream_t stream
+);
+void customCudaZ2HadamardSwiGLU(
+  const half* inX13EO, half* outActEO, int halfTokens, int ffnChannels, cudaStream_t stream
+);
+
+// Pack NHWC twin streams [2B, XY, C] = [h_u; h_v] into [2B, XY, 2C] = [[h_u, h_v]; [h_v, h_u]].
+void customCudaZ2ConcatTwinStreamsNHWC(
+  const float* inTwin, float* outHeads, int halfTokens, int cSize, cudaStream_t stream
+);
+void customCudaZ2ConcatTwinStreamsNHWC(
+  const half* inTwin, half* outHeads, int halfTokens, int cSize, cudaStream_t stream
+);
+
+// Combine ValueHead outputs from [2B, ...] = [val(h_uv); val(h_vu)] into [B, ...] with exact Z2 parity.
+void customCudaZ2CombineValueOutputs(
+  const float* val2B, float* valOut,
+  const float* scoreVal2B, float* scoreValOut, int scoreValChannels,
+  const float* own2B, float* ownOut, int xySize,
+  int batchSize, cudaStream_t stream
+);
+
 #endif  // NEURALNET_CUDAANDROCMHELPERS_H_

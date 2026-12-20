@@ -199,19 +199,22 @@ struct GlobalPoolingResidualBlockDesc {
 struct NestedBottleneckResidualBlockDesc {
   std::string name;
   int numBlocks;
+  bool isZ2;
 
   BatchNormLayerDesc preBN;
   ActivationLayerDesc preActivation;
   ConvLayerDesc preConv;
+  ConvLayerDesc preConvOdd;
 
   std::vector<std::pair<int, unique_ptr_void>> blocks;
 
   BatchNormLayerDesc postBN;
   ActivationLayerDesc postActivation;
   ConvLayerDesc postConv;
+  ConvLayerDesc postConvOdd;
 
   NestedBottleneckResidualBlockDesc();
-  NestedBottleneckResidualBlockDesc(std::istream& in, int modelVersion, bool binaryFloats);
+  NestedBottleneckResidualBlockDesc(std::istream& in, int modelVersion, bool binaryFloats, bool isZ2Block = false);
   NestedBottleneckResidualBlockDesc(NestedBottleneckResidualBlockDesc&& other);
 
   NestedBottleneckResidualBlockDesc(const NestedBottleneckResidualBlockDesc&) = delete;
@@ -287,12 +290,17 @@ struct TransformerAttentionDesc {
   bool useRope;
   bool learnableRope;
   bool useQKNorm;
+  bool isZ2;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc qProj;
   MatMulLayerDesc kProj;
   MatMulLayerDesc vProj;
   MatMulLayerDesc outProj;
+  MatMulLayerDesc qProjOdd;
+  MatMulLayerDesc kProjOdd;
+  MatMulLayerDesc vProjOdd;
+  MatMulLayerDesc outProjOdd;
 
   // For learnable RoPE: (numKVHeads, numPairs, 2) flattened
   int ropeNumKVHeads;
@@ -307,7 +315,7 @@ struct TransformerAttentionDesc {
   TransformerRMSNormDesc kNorm;
 
   TransformerAttentionDesc();
-  TransformerAttentionDesc(std::istream& in, bool binaryFloats, bool hasQKNorm = false);
+  TransformerAttentionDesc(std::istream& in, bool binaryFloats, bool hasQKNorm = false, bool isZ2Block = false);
   TransformerAttentionDesc(TransformerAttentionDesc&& other);
 
   TransformerAttentionDesc(const TransformerAttentionDesc&) = delete;
@@ -331,14 +339,18 @@ struct TransformerFFNDesc {
   int numChannels;
   int ffnChannels;
   bool useSwiGLU;
+  bool isZ2;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc linear1;
   MatMulLayerDesc linearGate;  // only used when useSwiGLU
   MatMulLayerDesc linear2;
+  MatMulLayerDesc linear1Odd;
+  MatMulLayerDesc linearGateOdd;
+  MatMulLayerDesc linear2Odd;
 
   TransformerFFNDesc();
-  TransformerFFNDesc(std::istream& in, bool binaryFloats);
+  TransformerFFNDesc(std::istream& in, bool binaryFloats, bool isZ2Block = false);
   TransformerFFNDesc(TransformerFFNDesc&& other);
 
   TransformerFFNDesc(const TransformerFFNDesc&) = delete;
@@ -394,6 +406,7 @@ struct TrunkDesc {
 
   int metaEncoderVersion;
   int trunkNormKind;  // TRUNK_NORM_KIND_*
+  bool colorEquivariantZ2;
 
   ConvLayerDesc initialConv;
   MatMulLayerDesc initialMatMul;

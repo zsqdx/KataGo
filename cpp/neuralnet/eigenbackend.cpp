@@ -1746,6 +1746,8 @@ struct Trunk {
       initialMatMul(desc.initialMatMul),
       blocks(desc.blocks,desc.numBlocks,nnX,nnY)
   {
+    if(desc.colorEquivariantZ2)
+      throw StringError(desc.name + ": Z2 color-equivariant models are not yet supported in Eigen backend");
     if(desc.trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
       trunkTipBN = std::make_unique<BatchNormLayer>(desc.trunkTipBN, desc.trunkTipActivation);
     }

@@ -5062,3 +5062,550 @@ void customCudaApplyQKNorm(
     totalTokens, numHeads, numKVHeads, qHeadDim, qStride, kvStride
   );
 }
+
+//--------------------------------------------------------------------------------------------------------------
+// Z2 color-equivariant twin-stream support kernels
+
+static constexpr float Z2_INV_SQRT2 = 0.7071067811865475244f;
+static constexpr float Z2_TO_MOVE_SCALE_CONST = 0.1f;
+
+__device__ __forceinline__ int z2SwapSpatialChannel(int c) {
+  if(c == 1) return 2;
+  if(c == 2) return 1;
+  if(c == 18) return 19;
+  if(c == 19) return 18;
+  if(c == 20) return 21;
+  if(c == 21) return 20;
+  return c;
+}
+
+__device__ __forceinline__ float z2GlobalSign(int g) {
+  return (g == 5 || g == 16 || g == 18) ? -1.0f : 1.0f;
+}
+
+template<typename T>
+__global__
+void buildZ2TwinSpatialKernel(
+  const T* __restrict__ inSpatial,
+  T* __restrict__ outSpatial2B,
+  int batchSize,
+  int numC,
+  int xySize,
+  bool inputsUseNHWC
+) {
+  const size_t total = (size_t)batchSize * (size_t)numC * (size_t)xySize;
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  const size_t planeStride = (size_t)numC * (size_t)xySize;
+  for(size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; idx < total; idx += stride) {
+    const T val = inSpatial[idx];
+    outSpatial2B[idx] = val;
+    const int b = (int)(idx / planeStride);
+    const size_t rem = idx - (size_t)b * planeStride;
+    size_t dstOffset;
+    if(inputsUseNHWC) {
+      const int xy = (int)(rem / (size_t)numC);
+      const int c = (int)(rem - (size_t)xy * (size_t)numC);
+      const int cSwap = z2SwapSpatialChannel(c);
+      dstOffset = (size_t)(batchSize + b) * planeStride + (size_t)xy * (size_t)numC + (size_t)cSwap;
+    }
+    else {
+      const int c = (int)(rem / (size_t)xySize);
+      const int xy = (int)(rem - (size_t)c * (size_t)xySize);
+      const int cSwap = z2SwapSpatialChannel(c);
+      dstOffset = (size_t)(batchSize + b) * planeStride + (size_t)cSwap * (size_t)xySize + (size_t)xy;
+    }
+    outSpatial2B[dstOffset] = val;
+  }
+}
+
+__global__
+void buildZ2TwinGlobalFloatKernel(
+  const float* __restrict__ inGlobal,
+  float* __restrict__ outGlobal2B,
+  int batchSize,
+  int numG
+) {
+  const int outG = numG + 1;
+  const int total = batchSize * outG;
+  const int stride = gridDim.x * blockDim.x;
+  for(int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const int b = idx / outG;
+    const int g = idx - b * outG;
+    if(g < numG) {
+      const float val = inGlobal[b * numG + g];
+      outGlobal2B[b * outG + g] = val;
+      outGlobal2B[(batchSize + b) * outG + g] = val * z2GlobalSign(g);
+    }
+    else {
+      outGlobal2B[b * outG + g] = Z2_TO_MOVE_SCALE_CONST;
+      outGlobal2B[(batchSize + b) * outG + g] = -Z2_TO_MOVE_SCALE_CONST;
+    }
+  }
+}
+
+__global__
+void buildZ2TwinGlobalHalfKernel(
+  const half* __restrict__ inGlobal,
+  half* __restrict__ outGlobal2B,
+  int batchSize,
+  int numG
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const int outG = numG + 1;
+  const int total = batchSize * outG;
+  const int stride = gridDim.x * blockDim.x;
+  for(int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const int b = idx / outG;
+    const int g = idx - b * outG;
+    if(g < numG) {
+      const float val = __half2float(inGlobal[b * numG + g]);
+      outGlobal2B[b * outG + g] = __float2half(val);
+      outGlobal2B[(batchSize + b) * outG + g] = __float2half(val * z2GlobalSign(g));
+    }
+    else {
+      outGlobal2B[b * outG + g] = __float2half(Z2_TO_MOVE_SCALE_CONST);
+      outGlobal2B[(batchSize + b) * outG + g] = __float2half(-Z2_TO_MOVE_SCALE_CONST);
+    }
+  }
+#endif
+}
+
+void customCudaBuildZ2TwinInputs(
+  const float* inSpatial, const float* inGlobal,
+  float* outSpatial2B, float* outGlobal2B,
+  int batchSize, int numSpatialChannels, int xySize, int numGlobalChannels, bool inputsUseNHWC, cudaStream_t stream
+) {
+  const size_t totalS = (size_t)batchSize * (size_t)numSpatialChannels * (size_t)xySize;
+  const int threads = 256;
+  size_t blocksS = (totalS + threads - 1) / threads;
+  if(blocksS > 65535) blocksS = 65535;
+  buildZ2TwinSpatialKernel<float><<<(unsigned int)blocksS, threads, 0, stream>>>(
+    inSpatial, outSpatial2B, batchSize, numSpatialChannels, xySize, inputsUseNHWC
+  );
+  const int totalG = batchSize * (numGlobalChannels + 1);
+  int blocksG = (totalG + threads - 1) / threads;
+  if(blocksG < 1) blocksG = 1;
+  buildZ2TwinGlobalFloatKernel<<<(unsigned int)blocksG, threads, 0, stream>>>(
+    inGlobal, outGlobal2B, batchSize, numGlobalChannels
+  );
+}
+
+void customCudaBuildZ2TwinInputs(
+  const half* inSpatial, const half* inGlobal,
+  half* outSpatial2B, half* outGlobal2B,
+  int batchSize, int numSpatialChannels, int xySize, int numGlobalChannels, bool inputsUseNHWC, cudaStream_t stream
+) {
+  const size_t totalS = (size_t)batchSize * (size_t)numSpatialChannels * (size_t)xySize;
+  const int threads = 256;
+  size_t blocksS = (totalS + threads - 1) / threads;
+  if(blocksS > 65535) blocksS = 65535;
+  buildZ2TwinSpatialKernel<half><<<(unsigned int)blocksS, threads, 0, stream>>>(
+    inSpatial, outSpatial2B, batchSize, numSpatialChannels, xySize, inputsUseNHWC
+  );
+  const int totalG = batchSize * (numGlobalChannels + 1);
+  int blocksG = (totalG + threads - 1) / threads;
+  if(blocksG < 1) blocksG = 1;
+  buildZ2TwinGlobalHalfKernel<<<(unsigned int)blocksG, threads, 0, stream>>>(
+    inGlobal, outGlobal2B, batchSize, numGlobalChannels
+  );
+}
+
+__global__
+void z2HadamardInplaceFloatKernel(float* __restrict__ buf, size_t halfElems) {
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfElems; i += stride) {
+    const float a = buf[i];
+    const float b = buf[i + halfElems];
+    buf[i] = (a + b) * Z2_INV_SQRT2;
+    buf[i + halfElems] = (a - b) * Z2_INV_SQRT2;
+  }
+}
+
+__global__
+void z2HadamardInplaceHalfVec8Kernel(uint4* __restrict__ buf, size_t halfVecs) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfVecs; i += stride) {
+    uint4 va = buf[i];
+    uint4 vb = buf[i + halfVecs];
+    half* ha = reinterpret_cast<half*>(&va);
+    half* hb = reinterpret_cast<half*>(&vb);
+    #pragma unroll
+    for(int k = 0; k < 8; k++) {
+      const float a = __half2float(ha[k]);
+      const float b = __half2float(hb[k]);
+      ha[k] = __float2half((a + b) * Z2_INV_SQRT2);
+      hb[k] = __float2half((a - b) * Z2_INV_SQRT2);
+    }
+    buf[i] = va;
+    buf[i + halfVecs] = vb;
+  }
+#endif
+}
+
+__global__
+void z2HadamardInplaceHalfKernel(half* __restrict__ buf, size_t halfElems) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfElems; i += stride) {
+    const float a = __half2float(buf[i]);
+    const float b = __half2float(buf[i + halfElems]);
+    buf[i] = __float2half((a + b) * Z2_INV_SQRT2);
+    buf[i + halfElems] = __float2half((a - b) * Z2_INV_SQRT2);
+  }
+#endif
+}
+
+void customCudaZ2HadamardInplace(float* buf, size_t halfElems, cudaStream_t stream) {
+  if(halfElems == 0) return;
+  const int threads = 256;
+  size_t blocks = (halfElems + threads - 1) / threads;
+  if(blocks > 65535) blocks = 65535;
+  z2HadamardInplaceFloatKernel<<<(unsigned int)blocks, threads, 0, stream>>>(buf, halfElems);
+}
+
+void customCudaZ2HadamardInplace(half* buf, size_t halfElems, cudaStream_t stream) {
+  if(halfElems == 0) return;
+  const int threads = 256;
+  if((halfElems & 7) == 0 && (((uintptr_t)buf) & 15) == 0) {
+    const size_t halfVecs = halfElems >> 3;
+    size_t blocks = (halfVecs + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardInplaceHalfVec8Kernel<<<(unsigned int)blocks, threads, 0, stream>>>(reinterpret_cast<uint4*>(buf), halfVecs);
+  }
+  else {
+    size_t blocks = (halfElems + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardInplaceHalfKernel<<<(unsigned int)blocks, threads, 0, stream>>>(buf, halfElems);
+  }
+}
+
+__global__
+void z2HadamardAddInplaceFloatKernel(float* __restrict__ trunk, const float* __restrict__ eo, size_t halfElems) {
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfElems; i += stride) {
+    const float e = eo[i];
+    const float o = eo[i + halfElems];
+    trunk[i] += (e + o) * Z2_INV_SQRT2;
+    trunk[i + halfElems] += (e - o) * Z2_INV_SQRT2;
+  }
+}
+
+__global__
+void z2HadamardAddInplaceHalfVec8Kernel(uint4* __restrict__ trunk, const uint4* __restrict__ eo, size_t halfVecs) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfVecs; i += stride) {
+    uint4 vtu = trunk[i];
+    uint4 vtv = trunk[i + halfVecs];
+    const uint4 ve = eo[i];
+    const uint4 vo = eo[i + halfVecs];
+    half* htu = reinterpret_cast<half*>(&vtu);
+    half* htv = reinterpret_cast<half*>(&vtv);
+    const half* he = reinterpret_cast<const half*>(&ve);
+    const half* ho = reinterpret_cast<const half*>(&vo);
+    #pragma unroll
+    for(int k = 0; k < 8; k++) {
+      const float e = __half2float(he[k]);
+      const float o = __half2float(ho[k]);
+      htu[k] = __float2half(__half2float(htu[k]) + (e + o) * Z2_INV_SQRT2);
+      htv[k] = __float2half(__half2float(htv[k]) + (e - o) * Z2_INV_SQRT2);
+    }
+    trunk[i] = vtu;
+    trunk[i + halfVecs] = vtv;
+  }
+#endif
+}
+
+__global__
+void z2HadamardAddInplaceHalfKernel(half* __restrict__ trunk, const half* __restrict__ eo, size_t halfElems) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < halfElems; i += stride) {
+    const float e = __half2float(eo[i]);
+    const float o = __half2float(eo[i + halfElems]);
+    trunk[i] = __float2half(__half2float(trunk[i]) + (e + o) * Z2_INV_SQRT2);
+    trunk[i + halfElems] = __float2half(__half2float(trunk[i + halfElems]) + (e - o) * Z2_INV_SQRT2);
+  }
+#endif
+}
+
+void customCudaZ2HadamardAddInplace(float* trunk, const float* eo, size_t halfElems, cudaStream_t stream) {
+  if(halfElems == 0) return;
+  const int threads = 256;
+  size_t blocks = (halfElems + threads - 1) / threads;
+  if(blocks > 65535) blocks = 65535;
+  z2HadamardAddInplaceFloatKernel<<<(unsigned int)blocks, threads, 0, stream>>>(trunk, eo, halfElems);
+}
+
+void customCudaZ2HadamardAddInplace(half* trunk, const half* eo, size_t halfElems, cudaStream_t stream) {
+  if(halfElems == 0) return;
+  const int threads = 256;
+  if((halfElems & 7) == 0 && (((uintptr_t)trunk) & 15) == 0 && (((uintptr_t)eo) & 15) == 0) {
+    const size_t halfVecs = halfElems >> 3;
+    size_t blocks = (halfVecs + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardAddInplaceHalfVec8Kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+      reinterpret_cast<uint4*>(trunk), reinterpret_cast<const uint4*>(eo), halfVecs
+    );
+  }
+  else {
+    size_t blocks = (halfElems + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardAddInplaceHalfKernel<<<(unsigned int)blocks, threads, 0, stream>>>(trunk, eo, halfElems);
+  }
+}
+
+__global__
+void z2HadamardSwiGLUFloatKernel(
+  const float* __restrict__ inX13EO,
+  float* __restrict__ outActEO,
+  int halfTokens,
+  int ffnChannels
+) {
+  const size_t total = (size_t)halfTokens * (size_t)ffnChannels;
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  const size_t halfInStride = (size_t)halfTokens * (size_t)(2 * ffnChannels);
+  for(size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; idx < total; idx += stride) {
+    const size_t t = idx / (size_t)ffnChannels;
+    const size_t c = idx - t * (size_t)ffnChannels;
+    const size_t baseE = t * (size_t)(2 * ffnChannels) + c;
+    const size_t baseO = halfInStride + baseE;
+    const float x1e = inX13EO[baseE];
+    const float xge = inX13EO[baseE + (size_t)ffnChannels];
+    const float x1o = inX13EO[baseO];
+    const float xgo = inX13EO[baseO + (size_t)ffnChannels];
+    const float x1u = (x1e + x1o) * Z2_INV_SQRT2;
+    const float x1v = (x1e - x1o) * Z2_INV_SQRT2;
+    const float xgu = (xge + xgo) * Z2_INV_SQRT2;
+    const float xgv = (xge - xgo) * Z2_INV_SQRT2;
+    const float hu = siluf(x1u) * xgu;
+    const float hv = siluf(x1v) * xgv;
+    outActEO[idx] = (hu + hv) * Z2_INV_SQRT2;
+    outActEO[total + idx] = (hu - hv) * Z2_INV_SQRT2;
+  }
+}
+
+__global__
+void z2HadamardSwiGLUHalfVec8Kernel(
+  const uint4* __restrict__ inX13EO,
+  uint4* __restrict__ outActEO,
+  int halfTokens,
+  int ffnVecs
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t total = (size_t)halfTokens * (size_t)ffnVecs;
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  const size_t halfInStride = (size_t)halfTokens * (size_t)(2 * ffnVecs);
+  for(size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; idx < total; idx += stride) {
+    const size_t t = idx / (size_t)ffnVecs;
+    const size_t c = idx - t * (size_t)ffnVecs;
+    const size_t baseE = t * (size_t)(2 * ffnVecs) + c;
+    const size_t baseO = halfInStride + baseE;
+    const uint4 vx1e = inX13EO[baseE];
+    const uint4 vxge = inX13EO[baseE + (size_t)ffnVecs];
+    const uint4 vx1o = inX13EO[baseO];
+    const uint4 vxgo = inX13EO[baseO + (size_t)ffnVecs];
+    const half* hx1e = reinterpret_cast<const half*>(&vx1e);
+    const half* hxge = reinterpret_cast<const half*>(&vxge);
+    const half* hx1o = reinterpret_cast<const half*>(&vx1o);
+    const half* hxgo = reinterpret_cast<const half*>(&vxgo);
+    uint4 vhe, vho;
+    half* hhe = reinterpret_cast<half*>(&vhe);
+    half* hho = reinterpret_cast<half*>(&vho);
+    #pragma unroll
+    for(int k = 0; k < 8; k++) {
+      const float x1e = __half2float(hx1e[k]);
+      const float xge = __half2float(hxge[k]);
+      const float x1o = __half2float(hx1o[k]);
+      const float xgo = __half2float(hxgo[k]);
+      const float x1u = (x1e + x1o) * Z2_INV_SQRT2;
+      const float x1v = (x1e - x1o) * Z2_INV_SQRT2;
+      const float xgu = (xge + xgo) * Z2_INV_SQRT2;
+      const float xgv = (xge - xgo) * Z2_INV_SQRT2;
+      const float hu = siluf(x1u) * xgu;
+      const float hv = siluf(x1v) * xgv;
+      hhe[k] = __float2half((hu + hv) * Z2_INV_SQRT2);
+      hho[k] = __float2half((hu - hv) * Z2_INV_SQRT2);
+    }
+    outActEO[idx] = vhe;
+    outActEO[total + idx] = vho;
+  }
+#endif
+}
+
+__global__
+void z2HadamardSwiGLUHalfKernel(
+  const half* __restrict__ inX13EO,
+  half* __restrict__ outActEO,
+  int halfTokens,
+  int ffnChannels
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const size_t total = (size_t)halfTokens * (size_t)ffnChannels;
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  const size_t halfInStride = (size_t)halfTokens * (size_t)(2 * ffnChannels);
+  for(size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; idx < total; idx += stride) {
+    const size_t t = idx / (size_t)ffnChannels;
+    const size_t c = idx - t * (size_t)ffnChannels;
+    const size_t baseE = t * (size_t)(2 * ffnChannels) + c;
+    const size_t baseO = halfInStride + baseE;
+    const float x1e = __half2float(inX13EO[baseE]);
+    const float xge = __half2float(inX13EO[baseE + (size_t)ffnChannels]);
+    const float x1o = __half2float(inX13EO[baseO]);
+    const float xgo = __half2float(inX13EO[baseO + (size_t)ffnChannels]);
+    const float x1u = (x1e + x1o) * Z2_INV_SQRT2;
+    const float x1v = (x1e - x1o) * Z2_INV_SQRT2;
+    const float xgu = (xge + xgo) * Z2_INV_SQRT2;
+    const float xgv = (xge - xgo) * Z2_INV_SQRT2;
+    const float hu = siluf(x1u) * xgu;
+    const float hv = siluf(x1v) * xgv;
+    outActEO[idx] = __float2half((hu + hv) * Z2_INV_SQRT2);
+    outActEO[total + idx] = __float2half((hu - hv) * Z2_INV_SQRT2);
+  }
+#endif
+}
+
+void customCudaZ2HadamardSwiGLU(
+  const float* inX13EO, float* outActEO, int halfTokens, int ffnChannels, cudaStream_t stream
+) {
+  const size_t total = (size_t)halfTokens * (size_t)ffnChannels;
+  if(total == 0) return;
+  const int threads = 256;
+  size_t blocks = (total + threads - 1) / threads;
+  if(blocks > 65535) blocks = 65535;
+  z2HadamardSwiGLUFloatKernel<<<(unsigned int)blocks, threads, 0, stream>>>(inX13EO, outActEO, halfTokens, ffnChannels);
+}
+
+void customCudaZ2HadamardSwiGLU(
+  const half* inX13EO, half* outActEO, int halfTokens, int ffnChannels, cudaStream_t stream
+) {
+  const size_t total = (size_t)halfTokens * (size_t)ffnChannels;
+  if(total == 0) return;
+  const int threads = 256;
+  if((ffnChannels & 7) == 0 && (((uintptr_t)inX13EO) & 15) == 0 && (((uintptr_t)outActEO) & 15) == 0) {
+    const int ffnVecs = ffnChannels >> 3;
+    const size_t totalVecs = (size_t)halfTokens * (size_t)ffnVecs;
+    size_t blocks = (totalVecs + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardSwiGLUHalfVec8Kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(inX13EO), reinterpret_cast<uint4*>(outActEO), halfTokens, ffnVecs
+    );
+  }
+  else {
+    size_t blocks = (total + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2HadamardSwiGLUHalfKernel<<<(unsigned int)blocks, threads, 0, stream>>>(inX13EO, outActEO, halfTokens, ffnChannels);
+  }
+}
+
+template<typename T>
+__global__
+void z2ConcatTwinStreamsNHWCKernel(
+  const T* __restrict__ inTwin,
+  T* __restrict__ outHeads,
+  int halfTokens,
+  int cSize
+) {
+  const size_t total = (size_t)halfTokens * (size_t)cSize;
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  const size_t halfOutStride = (size_t)halfTokens * (size_t)(2 * cSize);
+  for(size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; idx < total; idx += stride) {
+    const size_t t = idx / (size_t)cSize;
+    const size_t c = idx - t * (size_t)cSize;
+    const T u = inTwin[idx];
+    const T v = inTwin[total + idx];
+    const size_t dstU = t * (size_t)(2 * cSize) + c;
+    const size_t dstV = halfOutStride + dstU;
+    outHeads[dstU] = u;
+    outHeads[dstU + (size_t)cSize] = v;
+    outHeads[dstV] = v;
+    outHeads[dstV + (size_t)cSize] = u;
+  }
+}
+
+void customCudaZ2ConcatTwinStreamsNHWC(
+  const float* inTwin, float* outHeads, int halfTokens, int cSize, cudaStream_t stream
+) {
+  const size_t total = (size_t)halfTokens * (size_t)cSize;
+  if(total == 0) return;
+  const int threads = 256;
+  size_t blocks = (total + threads - 1) / threads;
+  if(blocks > 65535) blocks = 65535;
+  z2ConcatTwinStreamsNHWCKernel<float><<<(unsigned int)blocks, threads, 0, stream>>>(inTwin, outHeads, halfTokens, cSize);
+}
+
+void customCudaZ2ConcatTwinStreamsNHWC(
+  const half* inTwin, half* outHeads, int halfTokens, int cSize, cudaStream_t stream
+) {
+  const size_t total = (size_t)halfTokens * (size_t)cSize;
+  if(total == 0) return;
+  const int threads = 256;
+  size_t blocks = (total + threads - 1) / threads;
+  if(blocks > 65535) blocks = 65535;
+  z2ConcatTwinStreamsNHWCKernel<half><<<(unsigned int)blocks, threads, 0, stream>>>(inTwin, outHeads, halfTokens, cSize);
+}
+
+__global__
+void z2CombineValueScalarKernel(
+  const float* __restrict__ val2B,
+  float* __restrict__ valOut,
+  const float* __restrict__ scoreVal2B,
+  float* __restrict__ scoreValOut,
+  int scoreValChannels,
+  int batchSize
+) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if(b >= batchSize) return;
+  const float* vu = val2B + b * 3;
+  const float* vv = val2B + (batchSize + b) * 3;
+  float* vo = valOut + b * 3;
+  vo[0] = 0.5f * (vu[0] + vv[1]);
+  vo[1] = 0.5f * (vu[1] + vv[0]);
+  vo[2] = 0.5f * (vu[2] + vv[2]);
+
+  const float* su = scoreVal2B + b * scoreValChannels;
+  const float* sv = scoreVal2B + (batchSize + b) * scoreValChannels;
+  float* so = scoreValOut + b * scoreValChannels;
+  if(scoreValChannels >= 1) so[0] = 0.5f * (su[0] - sv[0]); // scoremean (odd)
+  if(scoreValChannels >= 2) so[1] = 0.5f * (su[1] + sv[1]); // scorestdev (even)
+  if(scoreValChannels >= 3) so[2] = 0.5f * (su[2] - sv[2]); // lead (odd)
+  if(scoreValChannels >= 4) so[3] = 0.5f * (su[3] + sv[3]); // vtime (even)
+  if(scoreValChannels >= 5) so[4] = 0.5f * (su[4] + sv[4]); // shortterm_value_error (even)
+  if(scoreValChannels >= 6) so[5] = 0.5f * (su[5] + sv[5]); // shortterm_score_error (even)
+}
+
+__global__
+void z2CombineOwnershipKernel(
+  const float* __restrict__ own2B,
+  float* __restrict__ ownOut,
+  size_t totalElems
+) {
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for(size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x; i < totalElems; i += stride) {
+    ownOut[i] = 0.5f * (own2B[i] - own2B[totalElems + i]);
+  }
+}
+
+void customCudaZ2CombineValueOutputs(
+  const float* val2B, float* valOut,
+  const float* scoreVal2B, float* scoreValOut, int scoreValChannels,
+  const float* own2B, float* ownOut, int xySize,
+  int batchSize, cudaStream_t stream
+) {
+  if(batchSize <= 0) return;
+  {
+    const int threads = 64;
+    const int blocks = (batchSize + threads - 1) / threads;
+    z2CombineValueScalarKernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+      val2B, valOut, scoreVal2B, scoreValOut, scoreValChannels, batchSize
+    );
+  }
+  {
+    const size_t total = (size_t)batchSize * (size_t)xySize;
+    const int threads = 256;
+    size_t blocks = (total + threads - 1) / threads;
+    if(blocks > 65535) blocks = 65535;
+    z2CombineOwnershipKernel<<<(unsigned int)blocks, threads, 0, stream>>>(own2B, ownOut, total);
+  }
+}

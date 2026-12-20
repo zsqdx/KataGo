@@ -801,9 +801,10 @@ void GlobalPoolingResidualBlockDesc::releaseWeights() {
 
 //-----------------------------------------------------------------------------
 
-NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc() {}
+NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc() : numBlocks(0), isZ2(false) {}
 
-NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(istream& in, int modelVersion, bool binaryFloats) {
+NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(istream& in, int modelVersion, bool binaryFloats, bool isZ2Block) {
+  isZ2 = isZ2Block;
   in >> name;
   if(in.fail())
     throw StringError(name + ": res block failed to parse name");
@@ -816,12 +817,26 @@ NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(istream& in
   preBN = BatchNormLayerDesc(in,binaryFloats);
   preActivation = ActivationLayerDesc(in,modelVersion);
   preConv = ConvLayerDesc(in,binaryFloats);
+  if(isZ2) {
+    preConvOdd = ConvLayerDesc(in,binaryFloats);
+    if(preConv.convXSize != 1 || preConv.convYSize != 1 ||
+       preConvOdd.convXSize != 1 || preConvOdd.convYSize != 1 ||
+       preConvOdd.inChannels != preConv.inChannels || preConvOdd.outChannels != preConv.outChannels)
+      throw StringError(name + ": z2 nested bottleneck preConv/preConvOdd must be matching 1x1 convs");
+  }
 
   parseResidualBlockStack(in, modelVersion, binaryFloats, name, numBlocks, preConv.outChannels, blocks);
 
   postBN = BatchNormLayerDesc(in,binaryFloats);
   postActivation = ActivationLayerDesc(in,modelVersion);
   postConv = ConvLayerDesc(in,binaryFloats);
+  if(isZ2) {
+    postConvOdd = ConvLayerDesc(in,binaryFloats);
+    if(postConv.convXSize != 1 || postConv.convYSize != 1 ||
+       postConvOdd.convXSize != 1 || postConvOdd.convYSize != 1 ||
+       postConvOdd.inChannels != postConv.inChannels || postConvOdd.outChannels != postConv.outChannels)
+      throw StringError(name + ": z2 nested bottleneck postConv/postConvOdd must be matching 1x1 convs");
+  }
 
   if(preBN.numChannels != preConv.inChannels)
     throw StringError(
@@ -847,18 +862,23 @@ NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(NestedBottl
 NestedBottleneckResidualBlockDesc& NestedBottleneckResidualBlockDesc::operator=(NestedBottleneckResidualBlockDesc&& other) {
   name = std::move(other.name);
   numBlocks = other.numBlocks;
+  isZ2 = other.isZ2;
   preBN = std::move(other.preBN);
   preActivation = std::move(other.preActivation);
   preConv = std::move(other.preConv);
+  preConvOdd = std::move(other.preConvOdd);
   blocks = std::move(other.blocks);
   postBN = std::move(other.postBN);
   postActivation = std::move(other.postActivation);
   postConv = std::move(other.postConv);
+  postConvOdd = std::move(other.postConvOdd);
   return *this;
 }
 
 void NestedBottleneckResidualBlockDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
   f(preConv);
+  if(isZ2)
+    f(preConvOdd);
   for(int i = 0; i < blocks.size(); i++) {
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
       const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
@@ -883,6 +903,8 @@ void NestedBottleneckResidualBlockDesc::iterConvLayers(const std::function<void(
     }
   }
   f(postConv);
+  if(isZ2)
+    f(postConvOdd);
 }
 
 double NestedBottleneckResidualBlockDesc::getSpatialConvDepth() const {
@@ -924,6 +946,8 @@ int64_t NestedBottleneckResidualBlockDesc::getNumParameters() const {
   int64_t numParameters = 0;
   numParameters += preBN.getNumParameters();
   numParameters += preConv.getNumParameters();
+  if(isZ2)
+    numParameters += preConvOdd.getNumParameters();
 
   for(int i = 0; i < blocks.size(); i++) {
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
@@ -952,6 +976,8 @@ int64_t NestedBottleneckResidualBlockDesc::getNumParameters() const {
   }
   numParameters += postBN.getNumParameters();
   numParameters += postConv.getNumParameters();
+  if(isZ2)
+    numParameters += postConvOdd.getNumParameters();
   return numParameters;
 }
 
@@ -1056,6 +1082,7 @@ void NestedBottleneckResidualBlockDesc::applyScale8ToReduceActivations() {
 void NestedBottleneckResidualBlockDesc::releaseWeights() {
   preBN.releaseWeights();
   preConv.releaseWeights();
+  preConvOdd.releaseWeights();
   for(int i = 0; i < blocks.size(); i++) {
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
       ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
@@ -1083,6 +1110,7 @@ void NestedBottleneckResidualBlockDesc::releaseWeights() {
   }
   postBN.releaseWeights();
   postConv.releaseWeights();
+  postConvOdd.releaseWeights();
 }
 
 //-----------------------------------------------------------------------------
@@ -1189,12 +1217,13 @@ void TransformerRMSNormDesc::releaseWeights() {
 
 TransformerAttentionDesc::TransformerAttentionDesc()
   : numHeads(0), numKVHeads(0), qHeadDim(0), vHeadDim(0),
-    useRope(false), learnableRope(false), useQKNorm(false),
+    useRope(false), learnableRope(false), useQKNorm(false), isZ2(false),
     ropeNumKVHeads(0), ropeNumPairs(0), ropeTheta(0.0f)
 {}
 
-TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats, bool hasQKNorm) {
+TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats, bool hasQKNorm, bool isZ2Block) {
   useQKNorm = hasQKNorm;
+  isZ2 = isZ2Block;
   in >> name;
   if(in.fail())
     throw StringError(name + ": transformer attention block failed to parse name");
@@ -1231,6 +1260,17 @@ TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloat
   kProj = MatMulLayerDesc(in, binaryFloats);
   vProj = MatMulLayerDesc(in, binaryFloats);
   outProj = MatMulLayerDesc(in, binaryFloats);
+  if(isZ2) {
+    qProjOdd = MatMulLayerDesc(in, binaryFloats);
+    kProjOdd = MatMulLayerDesc(in, binaryFloats);
+    vProjOdd = MatMulLayerDesc(in, binaryFloats);
+    outProjOdd = MatMulLayerDesc(in, binaryFloats);
+    if(qProjOdd.inChannels != qProj.inChannels || qProjOdd.outChannels != qProj.outChannels ||
+       kProjOdd.inChannels != kProj.inChannels || kProjOdd.outChannels != kProj.outChannels ||
+       vProjOdd.inChannels != vProj.inChannels || vProjOdd.outChannels != vProj.outChannels ||
+       outProjOdd.inChannels != outProj.inChannels || outProjOdd.outChannels != outProj.outChannels)
+      throw StringError(name + ": z2 transformer attention odd projection shapes mismatch even projection shapes");
+  }
 
   if(qProj.outChannels != numHeads * qHeadDim)
     throw StringError(name + Global::strprintf(": qProj.outChannels (%d) != numHeads*qHeadDim (%d)", qProj.outChannels, numHeads * qHeadDim));
@@ -1317,11 +1357,16 @@ TransformerAttentionDesc& TransformerAttentionDesc::operator=(TransformerAttenti
   useRope = other.useRope;
   learnableRope = other.learnableRope;
   useQKNorm = other.useQKNorm;
+  isZ2 = other.isZ2;
   preLN = std::move(other.preLN);
   qProj = std::move(other.qProj);
   kProj = std::move(other.kProj);
   vProj = std::move(other.vProj);
   outProj = std::move(other.outProj);
+  qProjOdd = std::move(other.qProjOdd);
+  kProjOdd = std::move(other.kProjOdd);
+  vProjOdd = std::move(other.vProjOdd);
+  outProjOdd = std::move(other.outProjOdd);
   ropeNumKVHeads = other.ropeNumKVHeads;
   ropeNumPairs = other.ropeNumPairs;
   ropeFreqs = std::move(other.ropeFreqs);
@@ -1338,6 +1383,10 @@ int64_t TransformerAttentionDesc::getNumParameters() const {
     kProj.getNumParameters() +
     vProj.getNumParameters() +
     outProj.getNumParameters() +
+    qProjOdd.getNumParameters() +
+    kProjOdd.getNumParameters() +
+    vProjOdd.getNumParameters() +
+    outProjOdd.getNumParameters() +
     (int64_t)ropeFreqs.size() +  // learnable RoPE frequencies, empty for fixed/no RoPE
     qNorm.getNumParameters() +
     kNorm.getNumParameters();
@@ -1349,6 +1398,10 @@ void TransformerAttentionDesc::releaseWeights() {
   kProj.releaseWeights();
   vProj.releaseWeights();
   outProj.releaseWeights();
+  qProjOdd.releaseWeights();
+  kProjOdd.releaseWeights();
+  vProjOdd.releaseWeights();
+  outProjOdd.releaseWeights();
   std::vector<float>().swap(ropeFreqs);
   qNorm.releaseWeights();
   kNorm.releaseWeights();
@@ -1422,10 +1475,11 @@ void TransformerAttentionDesc::computeRopeCosSin(int nnXLen, int nnYLen, int pad
 //-----------------------------------------------------------------------------
 
 TransformerFFNDesc::TransformerFFNDesc()
-  : numChannels(0), ffnChannels(0), useSwiGLU(false)
+  : numChannels(0), ffnChannels(0), useSwiGLU(false), isZ2(false)
 {}
 
-TransformerFFNDesc::TransformerFFNDesc(istream& in, bool binaryFloats) {
+TransformerFFNDesc::TransformerFFNDesc(istream& in, bool binaryFloats, bool isZ2Block) {
+  isZ2 = isZ2Block;
   in >> name;
   if(in.fail())
     throw StringError(name + ": transformer ffn block failed to parse name");
@@ -1447,6 +1501,17 @@ TransformerFFNDesc::TransformerFFNDesc(istream& in, bool binaryFloats) {
     linearGate = MatMulLayerDesc(in, binaryFloats);
   }
   linear2 = MatMulLayerDesc(in, binaryFloats);
+  if(isZ2) {
+    linear1Odd = MatMulLayerDesc(in, binaryFloats);
+    if(useSwiGLU) {
+      linearGateOdd = MatMulLayerDesc(in, binaryFloats);
+    }
+    linear2Odd = MatMulLayerDesc(in, binaryFloats);
+    if(linear1Odd.inChannels != numChannels || linear1Odd.outChannels != ffnChannels ||
+       (useSwiGLU && (linearGateOdd.inChannels != numChannels || linearGateOdd.outChannels != ffnChannels)) ||
+       linear2Odd.inChannels != ffnChannels || linear2Odd.outChannels != numChannels)
+      throw StringError(name + ": z2 transformer ffn odd projection shapes mismatch even projection shapes");
+  }
 
   if(preLN.numChannels != numChannels)
     throw StringError(name + Global::strprintf(": preLN.numChannels (%d) != numChannels (%d)", preLN.numChannels, numChannels));
@@ -1476,10 +1541,14 @@ TransformerFFNDesc& TransformerFFNDesc::operator=(TransformerFFNDesc&& other) {
   numChannels = other.numChannels;
   ffnChannels = other.ffnChannels;
   useSwiGLU = other.useSwiGLU;
+  isZ2 = other.isZ2;
   preLN = std::move(other.preLN);
   linear1 = std::move(other.linear1);
   linearGate = std::move(other.linearGate);
   linear2 = std::move(other.linear2);
+  linear1Odd = std::move(other.linear1Odd);
+  linearGateOdd = std::move(other.linearGateOdd);
+  linear2Odd = std::move(other.linear2Odd);
   return *this;
 }
 
@@ -1488,7 +1557,10 @@ int64_t TransformerFFNDesc::getNumParameters() const {
     preLN.getNumParameters() +
     linear1.getNumParameters() +
     linearGate.getNumParameters() +  // empty when not using SwiGLU
-    linear2.getNumParameters();
+    linear2.getNumParameters() +
+    linear1Odd.getNumParameters() +
+    linearGateOdd.getNumParameters() +
+    linear2Odd.getNumParameters();
 }
 
 void TransformerFFNDesc::releaseWeights() {
@@ -1496,6 +1568,9 @@ void TransformerFFNDesc::releaseWeights() {
   linear1.releaseWeights();
   linearGate.releaseWeights();
   linear2.releaseWeights();
+  linear1Odd.releaseWeights();
+  linearGateOdd.releaseWeights();
+  linear2Odd.releaseWeights();
 }
 
 //-----------------------------------------------------------------------------
@@ -1556,8 +1631,9 @@ static void parseResidualBlockStack(
 
       blocks.emplace_back(GLOBAL_POOLING_BLOCK_KIND, std::move(descPtr));
     }
-    else if(kind == "nested_bottleneck_block") {
-      unique_ptr_void descPtr = make_unique_void(new NestedBottleneckResidualBlockDesc(in,modelVersion,binaryFloats));
+    else if(kind == "nested_bottleneck_block" || kind == "z2_nested_bottleneck_block") {
+      const bool isZ2 = (kind == "z2_nested_bottleneck_block");
+      unique_ptr_void descPtr = make_unique_void(new NestedBottleneckResidualBlockDesc(in,modelVersion,binaryFloats,isZ2));
       NestedBottleneckResidualBlockDesc& desc = *((NestedBottleneckResidualBlockDesc*)descPtr.get());
 
       if(desc.preBN.numChannels != trunkNumChannels)
@@ -1577,9 +1653,11 @@ static void parseResidualBlockStack(
 
       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND, std::move(descPtr));
     }
-    else if(kind == "transformer_attention_block" || kind == "transformer_attention_qkn_block") {
-      const bool hasQKNorm = (kind == "transformer_attention_qkn_block");
-      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats, hasQKNorm));
+    else if(kind == "transformer_attention_block" || kind == "transformer_attention_qkn_block" ||
+            kind == "z2_transformer_attention_block" || kind == "z2_transformer_attention_qkn_block") {
+      const bool hasQKNorm = (kind == "transformer_attention_qkn_block" || kind == "z2_transformer_attention_qkn_block");
+      const bool isZ2 = (kind == "z2_transformer_attention_block" || kind == "z2_transformer_attention_qkn_block");
+      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats, hasQKNorm, isZ2));
       TransformerAttentionDesc& desc = *((TransformerAttentionDesc*)descPtr.get());
 
       if(desc.qProj.inChannels != trunkNumChannels)
@@ -1599,8 +1677,9 @@ static void parseResidualBlockStack(
 
       blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(descPtr));
     }
-    else if(kind == "transformer_ffn_block") {
-      unique_ptr_void descPtr = make_unique_void(new TransformerFFNDesc(in, binaryFloats));
+    else if(kind == "transformer_ffn_block" || kind == "z2_transformer_ffn_block") {
+      const bool isZ2 = (kind == "z2_transformer_ffn_block");
+      unique_ptr_void descPtr = make_unique_void(new TransformerFFNDesc(in, binaryFloats, isZ2));
       TransformerFFNDesc& desc = *((TransformerFFNDesc*)descPtr.get());
 
       if(desc.numChannels != trunkNumChannels)
@@ -1723,7 +1802,8 @@ TrunkDesc::TrunkDesc()
     regularNumChannels(0),
     gpoolNumChannels(0),
     metaEncoderVersion(0),
-    trunkNormKind(TRUNK_NORM_KIND_STANDARD)
+    trunkNormKind(TRUNK_NORM_KIND_STANDARD),
+    colorEquivariantZ2(false)
 {}
 
 TrunkDesc::TrunkDesc(istream& in, int vrsn, bool binaryFloats, int metaEncVersion) {
@@ -1740,11 +1820,18 @@ TrunkDesc::TrunkDesc(istream& in, int vrsn, bool binaryFloats, int metaEncVersio
   metaEncoderVersion = metaEncVersion;
 
   trunkNormKind = TRUNK_NORM_KIND_STANDARD;
+  colorEquivariantZ2 = false;
   if(modelVersion >= 15) {
+    int optionB = 0;
     int unused = 0;
     in >> trunkNormKind;
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option B: " + Global::intToString(unused));
+    in >> optionB;
+    if(optionB == 0)
+      colorEquivariantZ2 = false;
+    else if(optionB == 1 && modelVersion >= 17)
+      colorEquivariantZ2 = true;
+    else
+      throw StringError(name + ": unknown/unsupported trunk option B: " + Global::intToString(optionB));
     in >> unused;
     if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option C: " + Global::intToString(unused));
     in >> unused;
@@ -1840,6 +1927,7 @@ TrunkDesc::TrunkDesc(TrunkDesc&& other) {
   gpoolNumChannels = other.gpoolNumChannels;
   metaEncoderVersion = other.metaEncoderVersion;
   trunkNormKind = other.trunkNormKind;
+  colorEquivariantZ2 = other.colorEquivariantZ2;
   initialConv = std::move(other.initialConv);
   initialMatMul = std::move(other.initialMatMul);
   sgfMetadataEncoder = std::move(other.sgfMetadataEncoder);
@@ -1859,6 +1947,7 @@ TrunkDesc& TrunkDesc::operator=(TrunkDesc&& other) {
   gpoolNumChannels = other.gpoolNumChannels;
   metaEncoderVersion = other.metaEncoderVersion;
   trunkNormKind = other.trunkNormKind;
+  colorEquivariantZ2 = other.colorEquivariantZ2;
   initialConv = std::move(other.initialConv);
   initialMatMul = std::move(other.initialMatMul);
   sgfMetadataEncoder = std::move(other.sgfMetadataEncoder);
@@ -1972,7 +2061,7 @@ void TrunkDesc::transformToReduceActivations() {
   // Top-level per-channel scaling: extract factors from trunk tip BN and push into
   // adjacent layers. This requires a standard BatchNorm trunk tip and no immediate-child
   // transformer blocks (RMSNorm is not invariant to per-channel scaling).
-  bool canDoTopLevelScaling = (trunkNormKind == TRUNK_NORM_KIND_STANDARD) && !blocksContainTransformer(blocks);
+  bool canDoTopLevelScaling = (trunkNormKind == TRUNK_NORM_KIND_STANDARD) && !blocksContainTransformer(blocks) && !colorEquivariantZ2;
 
   if(canDoTopLevelScaling) {
     std::vector<float> channelFactors;
@@ -2677,30 +2766,32 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
                ": numInputChannels (%d) != trunk.initialConv.inChannels (%d)",
                numInputChannels,
                trunk.initialConv.inChannels));
-  if(numInputGlobalChannels != trunk.initialMatMul.inChannels)
+  const int expectedGlobalChannels = trunk.colorEquivariantZ2 ? (numInputGlobalChannels + 1) : numInputGlobalChannels;
+  if(expectedGlobalChannels != trunk.initialMatMul.inChannels)
     throw StringError(
       name + Global::strprintf(
-               ": numInputChannels (%d) != trunk.initialMatMul.inChannels (%d)",
-               numInputGlobalChannels,
+               ": expectedGlobalChannels (%d) != trunk.initialMatMul.inChannels (%d)",
+               expectedGlobalChannels,
                trunk.initialMatMul.inChannels));
 
-  if(trunk.trunkNumChannels != policyHead.p1Conv.inChannels)
+  const int expectedHeadInChannels = trunk.colorEquivariantZ2 ? (2 * trunk.trunkNumChannels) : trunk.trunkNumChannels;
+  if(expectedHeadInChannels != policyHead.p1Conv.inChannels)
     throw StringError(
       name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != policyHead.p1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
+               ": expectedHeadInChannels (%d) != policyHead.p1Conv.inChannels (%d)",
+               expectedHeadInChannels,
                policyHead.p1Conv.inChannels));
-  if(trunk.trunkNumChannels != policyHead.g1Conv.inChannels)
+  if(expectedHeadInChannels != policyHead.g1Conv.inChannels)
     throw StringError(
       name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != policyHead.g1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
+               ": expectedHeadInChannels (%d) != policyHead.g1Conv.inChannels (%d)",
+               expectedHeadInChannels,
                policyHead.g1Conv.inChannels));
-  if(trunk.trunkNumChannels != valueHead.v1Conv.inChannels)
+  if(expectedHeadInChannels != valueHead.v1Conv.inChannels)
     throw StringError(
       name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != valueHead.v1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
+               ": expectedHeadInChannels (%d) != valueHead.v1Conv.inChannels (%d)",
+               expectedHeadInChannels,
                valueHead.v1Conv.inChannels));
 }
 
@@ -2847,6 +2938,8 @@ string ModelDesc::getShortInfoString() const {
     kind = isTransformer ? "nbt transformer" : "nbt convnet";
   else
     kind = isTransformer ? "transformer" : "convnet";
+  if(trunk.colorEquivariantZ2)
+    kind = "z2 " + kind;
   return kind + ", " + Global::int64ToString(getNumParameters()) + " params";
 }
 
@@ -2888,6 +2981,8 @@ bool ModelDesc::canApplyScale8ToReduceActivations() const {
   // - Non-standard trunk norm (RMSNorm is scale-invariant, so it would undo the 1/8 scaling)
   // - SiLU activation anywhere (no SiLU_SCALE8 variant exists)
   // - Any transformer blocks (their internal RMSNorm would undo the scaling)
+  if(trunk.colorEquivariantZ2)
+    return false;
   if(trunk.trunkNormKind != TRUNK_NORM_KIND_STANDARD)
     return false;
   if(trunk.trunkTipActivation.activation == ACTIVATION_SILU)

@@ -354,6 +354,8 @@ SWRMSNormLayerDesc rmsNormLayerDescToSwift(const RMSNormLayerDesc* desc) {
 }
 
 SWTrunkDesc trunkDescToSwift(const TrunkDesc* trunk) {
+  if(trunk->colorEquivariantZ2)
+    throw StringError(trunk->name + ": Z2 color-equivariant models are not yet supported in Metal backend");
   SWConvLayerDesc initialConv = convLayerDescToSwift(&trunk->initialConv);
   SWMatMulLayerDesc initialMatMul = matMulLayerDescToSwift(&trunk->initialMatMul);
   auto sgfMetadataEncoder = sGFMetadataEncoderDescToSwift(&trunk->sgfMetadataEncoder);

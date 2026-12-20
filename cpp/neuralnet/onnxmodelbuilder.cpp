@@ -1204,6 +1204,8 @@ Result build(
   // on its own, but implementing them directly in the onnx output gives an interesting knob to play with
   // in case it doesn't do a perfect job of that.
   bool trunkNHWC = b.transformerNHWC && trunk.hasAnyTransformerBlocks();
+  if(trunk.colorEquivariantZ2)
+    throw StringError(trunk.name + ": Z2 color-equivariant models are not yet supported in ONNX/TensorRT backend");
   if(trunkNHWC)
     cur = b.nchwToNhwc(cur, trunk.name + "/trunk");
   cur = b.buildBlockStack(cur, trunk.blocks, trunkNHWC);

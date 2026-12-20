@@ -464,6 +464,15 @@ enum class SharedWeightsKind : int {
   QKV_COMBINED_OUT_MAJOR = 9,
   // Out-major linear1 and gate weights interleaved by row, for RocmGemmOp::SWIGLU.
   FFN_SWIGLU_OUT_MAJOR = 10,
+  // Z2 color-equivariant packed [W_e; W_o] weight buffers.
+  Z2_CONV_1X1_MATMUL = 11,
+  Z2_QKV_COMBINED = 12,
+  Z2_Q_MATMUL = 13,
+  Z2_K_MATMUL = 14,
+  Z2_V_MATMUL = 15,
+  Z2_OUT_MATMUL = 16,
+  Z2_FFN_UP_COMBINED = 17,
+  Z2_FFN_DOWN_MATMUL = 18,
 };
 
 //Upload a weight buffer to the device, taking ownership of the allocation even if the upload
@@ -2437,6 +2446,100 @@ static void applySharedInputStridedMatMuls(
   }
 }
 
+// Run Z2 (even, odd) paired matmuls in a single strided-batched GEMM (batchCount = 2):
+//   out_e = W_e @ in_e,  out_o = W_o @ in_o
+// where packedWeightsEO = [W_e; W_o] (each [inChannels, outChannels] row-major = [outChannels, inChannels] col-major),
+// inBufEO = [in_e; in_o] (each [halfTokens, inChannels]), outBufEO = [out_e; out_o] (each [halfTokens, outChannels]).
+static void applyZ2StridedBatchedMatMul(
+  CudaHandles* cudaHandles,
+  ScratchBuffers* scratch,
+  bool usingFP16,
+  const string& name,
+  int outChannels,
+  int halfTokens,
+  int inChannels,
+  const void* packedWeightsEO,
+  const void* inBufEO,
+  void* outBufEO
+) {
+  const long long strideA = (long long)inChannels * outChannels;
+  const long long strideB = (long long)halfTokens * inChannels;
+  const long long strideC = (long long)halfTokens * outChannels;
+  if(!usingFP16) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUBLAS_ERR(name.c_str(),cublasSgemmStridedBatched(
+      cudaHandles->cublas,
+      CUBLAS_OP_N,
+      CUBLAS_OP_N,
+      outChannels,
+      halfTokens,
+      inChannels,
+      &alpha,
+      (const float*)packedWeightsEO, outChannels, strideA,
+      (const float*)inBufEO, inChannels, strideB,
+      &beta,
+      (float*)outBufEO, outChannels, strideC,
+      2
+    ));
+  }
+  else {
+#if defined(KATAGO_GPU_HIP) && defined(hipblasVersionMajor) && hipblasVersionMajor >= 2
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUBLAS_ERR(name.c_str(),hipblasGemmStridedBatchedEx(
+      cudaHandles->cublas,
+      HIPBLAS_OP_N,
+      HIPBLAS_OP_N,
+      outChannels,
+      halfTokens,
+      inChannels,
+      &alpha,
+      packedWeightsEO, HIP_R_16F, outChannels, strideA,
+      inBufEO, HIP_R_16F, inChannels, strideB,
+      &beta,
+      outBufEO, HIP_R_16F, outChannels, strideC,
+      2,
+      HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT
+    ));
+#else
+    const cublas_half_t* alpha = (const cublas_half_t*)scratch->oneBuf;
+    const cublas_half_t* beta = (const cublas_half_t*)scratch->zeroBuf;
+    CUBLAS_ERR(name.c_str(),cublasHgemmStridedBatched(
+      cudaHandles->cublas,
+      CUBLAS_OP_N,
+      CUBLAS_OP_N,
+      outChannels,
+      halfTokens,
+      inChannels,
+      alpha,
+      (const cublas_half_t*)packedWeightsEO, outChannels, strideA,
+      (const cublas_half_t*)inBufEO, inChannels, strideB,
+      beta,
+      (cublas_half_t*)outBufEO, outChannels, strideC,
+      2
+    ));
+#endif
+  }
+}
+
+static void applyZ2HadamardInplace(bool usingFP16, void* buf, size_t halfElems, cudaStream_t stream, const char* name) {
+  if(!usingFP16)
+    customCudaZ2HadamardInplace((float*)buf, halfElems, stream);
+  else
+    customCudaZ2HadamardInplace((half*)buf, halfElems, stream);
+  CUDA_ERR(name, cudaPeekAtLastError());
+}
+
+static void applyZ2HadamardAddInplace(bool usingFP16, void* trunk, const void* eo, size_t halfElems, cudaStream_t stream, const char* name) {
+  if(!usingFP16)
+    customCudaZ2HadamardAddInplace((float*)trunk, (const float*)eo, halfElems, stream);
+  else
+    customCudaZ2HadamardAddInplace((half*)trunk, (const half*)eo, halfElems, stream);
+  CUDA_ERR(name, cudaPeekAtLastError());
+}
+
 //---------------------------------------------------------------------------------
 
 struct MatBiasLayer {
@@ -2491,7 +2594,8 @@ struct MatBiasLayer {
 
 struct NormActConv {
   const BatchNormLayer norm;
-  const ConvLayer conv;
+  std::unique_ptr<ConvLayer> conv;
+  SharedDeviceBuf z2ConvWeights;
 
   const int inChannels;
   const int outChannels;
@@ -2499,6 +2603,7 @@ struct NormActConv {
   const int nnYLen;
   const bool usingFP16;
   const bool usingNHWC;
+  const bool isZ2;
 
   NormActConv() = delete;
   NormActConv(const NormActConv&) = delete;
@@ -2513,17 +2618,41 @@ struct NormActConv {
     int nnX,
     int nnY,
     bool useFP16,
-    bool useNHWC
+    bool useNHWC,
+    const ConvLayerDesc* convOddDesc = NULL
   ): norm(cudaHandles,normDesc,actDesc,nnX,nnY,useFP16,useNHWC),
-     conv(cudaHandles,manager,convDesc,useFP16,useNHWC),
      inChannels(norm.numChannels),
-     outChannels(conv.outChannels),
+     outChannels(convDesc->outChannels),
      nnXLen(nnX),
      nnYLen(nnY),
      usingFP16(useFP16),
-     usingNHWC(useNHWC)
+     usingNHWC(useNHWC),
+     isZ2(convOddDesc != NULL)
   {
-    testAssert(norm.numChannels == conv.inChannels);
+    testAssert(norm.numChannels == convDesc->inChannels);
+    if(!isZ2) {
+      conv = std::make_unique<ConvLayer>(cudaHandles,manager,convDesc,useFP16,useNHWC);
+    }
+    else {
+      if(!useNHWC)
+        throw StringError("Z2 NormActConv requires NHWC layout in " KATAGO_GPU_BACKEND_NAME " backend");
+      testAssert(convDesc->convXSize == 1 && convDesc->convYSize == 1);
+      testAssert(convOddDesc->convXSize == 1 && convOddDesc->convYSize == 1);
+      testAssert(convOddDesc->inChannels == inChannels && convOddDesc->outChannels == outChannels);
+      // Pack [wT_e; wT_o], each [inC, outC] row-major (= [outC, inC] col-major for cuBLAS).
+      const size_t matSize = (size_t)inChannels * outChannels;
+      vector<float> packed(2 * matSize);
+      for(int oc = 0; oc < outChannels; oc++) {
+        for(int ic = 0; ic < inChannels; ic++) {
+          packed[(size_t)ic * outChannels + oc] = convDesc->weights[(size_t)oc * inChannels + ic];
+          packed[matSize + (size_t)ic * outChannels + oc] = convOddDesc->weights[(size_t)oc * inChannels + ic];
+        }
+      }
+      z2ConvWeights = mallocAndCopyToDeviceMaybeShared(
+        convDesc->name + ":z2MatmulW",
+        [&](void*& b){ CudaUtils::mallocAndCopyToDevice(convDesc->name + ":z2MatmulW", packed, b, useFP16); },
+        convDesc, SharedWeightsKind::Z2_CONV_1X1_MATMUL, useFP16, cudaHandles->shareModelWeights);
+    }
   }
 
   ~NormActConv()
@@ -2533,11 +2662,43 @@ struct NormActConv {
     CudaHandles* cudaHandles,
     int batchSize
   ) const {
-    size_t bytes = 0;
-    size_t b;
-    b = conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    return bytes;
+    if(isZ2)
+      return 0;
+    return conv->requiredWorkspaceBytes(cudaHandles,batchSize);
+  }
+
+  void applyConv(
+    CudaHandles* cudaHandles,
+    ScratchBuffers* scratch,
+    int batchSize,
+    bool accumulate,
+    void* inScratchBuf,
+    void* outBuf,
+    void* workspaceBuf,
+    size_t workspaceBytes
+  ) const {
+    if(!isZ2) {
+      conv->apply(cudaHandles,scratch,batchSize,accumulate,inScratchBuf,outBuf,workspaceBuf,workspaceBytes);
+      return;
+    }
+    testAssert(batchSize % 2 == 0);
+    const int halfTokens = (batchSize / 2) * nnXLen * nnYLen;
+    applyZ2HadamardInplace(usingFP16, inScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, norm.name.c_str());
+    if(!accumulate) {
+      applyZ2StridedBatchedMatMul(
+        cudaHandles, scratch, usingFP16, norm.name + ":z2conv",
+        outChannels, halfTokens, inChannels, z2ConvWeights.buf, inScratchBuf, outBuf
+      );
+      applyZ2HadamardInplace(usingFP16, outBuf, (size_t)halfTokens * outChannels, cudaHandles->stream, norm.name.c_str());
+    }
+    else {
+      SizedBuf<void*> eoTmp(scratch->allocator, scratch->getBufSizeXY(outChannels));
+      applyZ2StridedBatchedMatMul(
+        cudaHandles, scratch, usingFP16, norm.name + ":z2conv",
+        outChannels, halfTokens, inChannels, z2ConvWeights.buf, inScratchBuf, eoTmp.buf
+      );
+      applyZ2HadamardAddInplace(usingFP16, outBuf, eoTmp.buf, (size_t)halfTokens * outChannels, cudaHandles->stream, norm.name.c_str());
+    }
   }
 
   void apply(
@@ -2556,7 +2717,7 @@ struct NormActConv {
 #ifdef DEBUG_INTERMEDIATE_VALUES
     CudaUtils::debugPrint3D(string("AFTER NORM "), inScratchBuf, batchSize, inChannels, nnXLen*nnYLen, usingNHWC, usingFP16);
 #endif
-    conv.apply(cudaHandles,scratch,batchSize,accumulate,inScratchBuf,outBuf,workspaceBuf,workspaceBytes);
+    applyConv(cudaHandles,scratch,batchSize,accumulate,inScratchBuf,outBuf,workspaceBuf,workspaceBytes);
   }
 
 };
@@ -2819,9 +2980,9 @@ struct NestedBottleneckResidualBlock {
     bool useFP16,
     bool useNHWC
   ): name(desc->name),
-     normActConv1(cudaHandles,manager,&desc->preBN,&desc->preActivation,&desc->preConv,nnX,nnY,useFP16,useNHWC),
+     normActConv1(cudaHandles,manager,&desc->preBN,&desc->preActivation,&desc->preConv,nnX,nnY,useFP16,useNHWC,desc->isZ2 ? &desc->preConvOdd : NULL),
      blocks(cudaHandles,manager,desc->numBlocks,desc->preConv.outChannels,desc->blocks,nnX,nnY,useFP16,useNHWC),
-     normActConv2(cudaHandles,manager,&desc->postBN,&desc->postActivation,&desc->postConv,nnX,nnY,useFP16,useNHWC)
+     normActConv2(cudaHandles,manager,&desc->postBN,&desc->postActivation,&desc->postConv,nnX,nnY,useFP16,useNHWC,desc->isZ2 ? &desc->postConvOdd : NULL)
   {
   }
 
@@ -2867,7 +3028,7 @@ struct NestedBottleneckResidualBlock {
 #ifdef DEBUG_INTERMEDIATE_VALUES
       CudaUtils::debugPrint3D(string("AFTER NORM "), trunkScratchBuf, batchSize, normActConv1.inChannels, normActConv1.nnXLen*normActConv1.nnYLen, normActConv1.usingNHWC, normActConv1.usingFP16);
 #endif
-      normActConv1.conv.apply(cudaHandles,scratch,batchSize,false,trunkScratchBuf,mid.buf,workspaceBuf,workspaceBytes);
+      normActConv1.applyConv(cudaHandles,scratch,batchSize,false,trunkScratchBuf,mid.buf,workspaceBuf,workspaceBytes);
     }
     else
       normActConv1.apply(cudaHandles,scratch,batchSize,false,trunkBuf,trunkScratchBuf,mid.buf,maskBuf,workspaceBuf,workspaceBytes);
@@ -2890,15 +3051,15 @@ struct NestedBottleneckResidualBlock {
     CudaUtils::debugPrint3D(string("AFTER NORM "), midScratch.buf, batchSize, normActConv2.inChannels, normActConv2.nnXLen*normActConv2.nnYLen, normActConv2.usingNHWC, normActConv2.usingFP16);
 #else
 #ifdef KATAGO_GPU_HIP
-    if(outNorm != NULL && normActConv2.conv.canApplyAddNormAct() && outNorm->usingFP16 && outNorm->usingNHWC) {
-      normActConv2.conv.applyAddNormAct(
+    if(outNorm != NULL && !normActConv2.isZ2 && normActConv2.conv->canApplyAddNormAct() && outNorm->usingFP16 && outNorm->usingNHWC) {
+      normActConv2.conv->applyAddNormAct(
         cudaHandles, batchSize, midScratch.buf, trunkBuf, maskBuf,
         outNorm->mergedScaleBuf.buf, outNorm->mergedBiasBuf.buf, outNorm->activation, outNormBuf);
       return;
     }
 #endif
 #endif
-    normActConv2.conv.apply(cudaHandles,scratch,batchSize,true,midScratch.buf,trunkBuf,workspaceBuf,workspaceBytes);
+    normActConv2.applyConv(cudaHandles,scratch,batchSize,true,midScratch.buf,trunkBuf,workspaceBuf,workspaceBytes);
     if(outNorm != NULL)
       outNorm->apply(cudaHandles,batchSize,trunkBuf,maskBuf,outNormBuf);
   }
@@ -3130,6 +3291,7 @@ struct TransformerAttentionBlock {
   const bool useRope;
   const bool learnableRope;
   const bool useQKNorm;
+  const bool isZ2;
   const int inChannels;
 
   const int nnXLen;
@@ -3138,7 +3300,11 @@ struct TransformerAttentionBlock {
   const bool usingNHWC;
 
   const TransformerRMSNormLayer preLN;
-  const MatMulLayer outProj;
+  std::unique_ptr<MatMulLayer> outProj;
+  SharedDeviceBuf z2QProjWeights;
+  SharedDeviceBuf z2KProjWeights;
+  SharedDeviceBuf z2VProjWeights;
+  SharedDeviceBuf z2OutProjWeights;
 
   // When the Q, K, and V projections all share one shape (numKVHeads == numHeads and
   // qHeadDim == vHeadDim), their weights are packed contiguously in qkvPackedWeights and the
@@ -3216,7 +3382,7 @@ struct TransformerAttentionBlock {
   // RMSNorm kernel. Without the fused GEMM kernels the fold would gain nothing, so the weights stay as they are.
   static bool foldsPreLNGain(CudaHandles* cudaHandles, const TransformerAttentionDesc* desc, bool useFP16) {
 #ifdef KATAGO_GPU_HIP
-    return cudaHandles->fusedGemmEnabled && !desc->useQKNorm && shouldCombineQKV(cudaHandles, desc, useFP16);
+    return cudaHandles->fusedGemmEnabled && !desc->useQKNorm && !desc->isZ2 && shouldCombineQKV(cudaHandles, desc, useFP16);
 #else
     (void)cudaHandles; (void)desc; (void)useFP16;
     return false;
@@ -3228,7 +3394,7 @@ struct TransformerAttentionBlock {
   // TrunkRowSumSq), and that variant has not lost the timed choice to hipBLAS, which applies preLN
   // first and would leave the statistics unused.
   bool usesTrunkRowSumSq(const CudaHandles* cudaHandles, int batchSize) const {
-    if(useQKNorm || !useCombinedQKV || qkvCombinedOutMajorWeights.buf == nullptr || inChannels % 32 != 0)
+    if(useQKNorm || isZ2 || !useCombinedQKV || qkvCombinedOutMajorWeights.buf == nullptr || inChannels % 32 != 0)
       return false;
     const int combinedN = numHeads * qHeadDim + numKVHeads * qHeadDim + numKVHeads * vHeadDim;
     return !rocmFusedGemmChoseHipblas(
@@ -3256,13 +3422,13 @@ struct TransformerAttentionBlock {
     useRope(desc->useRope),
     learnableRope(desc->learnableRope),
     useQKNorm(desc->useQKNorm),
+    isZ2(desc->isZ2),
     inChannels(desc->qProj.inChannels),
     nnXLen(nnX),
     nnYLen(nnY),
     usingFP16(useFP16),
     usingNHWC(useNHWC),
     preLN(cudaHandles, &desc->preLN, useFP16, foldsPreLNGain(cudaHandles, desc, useFP16)),
-    outProj(cudaHandles, &desc->outProj, useFP16, true),
     sameQKVShapes(
       desc->qProj.inChannels == desc->kProj.inChannels &&
       desc->qProj.inChannels == desc->vProj.inChannels &&
@@ -3322,6 +3488,74 @@ struct TransformerAttentionBlock {
           name + ": " KATAGO_GPU_BACKEND_NAME " backend has no attention kernel for query and value head dims " +
           Global::intToString(qHeadDim) + " and " + Global::intToString(vHeadDim) + noKernelReason);
     }
+    if(isZ2) {
+      auto packEO = [](const vector<float>& we, const vector<float>& wo) {
+        vector<float> p;
+        p.reserve(we.size() + wo.size());
+        p.insert(p.end(), we.begin(), we.end());
+        p.insert(p.end(), wo.begin(), wo.end());
+        return p;
+      };
+      z2OutProjWeights = mallocAndCopyToDeviceMaybeShared(
+        name + ":z2OutProj",
+        [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2OutProj", packEO(desc->outProj.weights, desc->outProjOdd.weights), b, useFP16); },
+        desc, SharedWeightsKind::Z2_OUT_MATMUL, useFP16, cudaHandles->shareModelWeights);
+      if(useCombinedQKV) {
+#ifdef KATAGO_GPU_CUDA
+        if(!cudaHandles->loggedUsingCombinedQKV) {
+          cudaHandles->loggedUsingCombinedQKV = true;
+          if(cudaHandles->logger != NULL)
+            cudaHandles->logger->write("Cuda backend: using combined QKV projection for attention");
+        }
+#endif
+        const int qTot = numHeads * qHeadDim;
+        const int kTot = numKVHeads * qHeadDim;
+        const int vTot = numKVHeads * vHeadDim;
+        const size_t combinedN = (size_t)qTot + kTot + vTot;
+        const size_t halfMat = (size_t)inChannels * combinedN;
+        vector<float> packed(2 * halfMat);
+        for(int i = 0; i < inChannels; i++) {
+          std::copy(
+            desc->qProj.weights.begin() + (size_t)i * qTot, desc->qProj.weights.begin() + (size_t)(i+1) * qTot,
+            packed.begin() + i * combinedN);
+          std::copy(
+            desc->kProj.weights.begin() + (size_t)i * kTot, desc->kProj.weights.begin() + (size_t)(i+1) * kTot,
+            packed.begin() + i * combinedN + qTot);
+          std::copy(
+            desc->vProj.weights.begin() + (size_t)i * vTot, desc->vProj.weights.begin() + (size_t)(i+1) * vTot,
+            packed.begin() + i * combinedN + qTot + kTot);
+          std::copy(
+            desc->qProjOdd.weights.begin() + (size_t)i * qTot, desc->qProjOdd.weights.begin() + (size_t)(i+1) * qTot,
+            packed.begin() + halfMat + i * combinedN);
+          std::copy(
+            desc->kProjOdd.weights.begin() + (size_t)i * kTot, desc->kProjOdd.weights.begin() + (size_t)(i+1) * kTot,
+            packed.begin() + halfMat + i * combinedN + qTot);
+          std::copy(
+            desc->vProjOdd.weights.begin() + (size_t)i * vTot, desc->vProjOdd.weights.begin() + (size_t)(i+1) * vTot,
+            packed.begin() + halfMat + i * combinedN + qTot + kTot);
+        }
+        qkvPackedWeights = mallocAndCopyToDeviceMaybeShared(
+          name + ":z2QkvCombined",
+          [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2QkvCombined", packed, b, useFP16); },
+          desc, SharedWeightsKind::Z2_QKV_COMBINED, useFP16, cudaHandles->shareModelWeights);
+      }
+      else {
+        z2QProjWeights = mallocAndCopyToDeviceMaybeShared(
+          name + ":z2QProj",
+          [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2QProj", packEO(desc->qProj.weights, desc->qProjOdd.weights), b, useFP16); },
+          desc, SharedWeightsKind::Z2_Q_MATMUL, useFP16, cudaHandles->shareModelWeights);
+        z2KProjWeights = mallocAndCopyToDeviceMaybeShared(
+          name + ":z2KProj",
+          [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2KProj", packEO(desc->kProj.weights, desc->kProjOdd.weights), b, useFP16); },
+          desc, SharedWeightsKind::Z2_K_MATMUL, useFP16, cudaHandles->shareModelWeights);
+        z2VProjWeights = mallocAndCopyToDeviceMaybeShared(
+          name + ":z2VProj",
+          [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2VProj", packEO(desc->vProj.weights, desc->vProjOdd.weights), b, useFP16); },
+          desc, SharedWeightsKind::Z2_V_MATMUL, useFP16, cudaHandles->shareModelWeights);
+      }
+    }
+    else {
+    outProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->outProj, useFP16, true);
     if(useCombinedQKV) {
 #ifdef KATAGO_GPU_CUDA
       if(!cudaHandles->loggedUsingCombinedQKV) {
@@ -3383,6 +3617,7 @@ struct TransformerAttentionBlock {
       qProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->qProj, useFP16);
       kProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->kProj, useFP16);
       vProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->vProj, useFP16);
+    }
     }
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -3566,7 +3801,41 @@ struct TransformerAttentionBlock {
         batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qStrideElts, kvStrideElts, dot2Rope, cudaHandles->stream);
     };
 #endif
-    if(useCombinedQKV) {
+    if(isZ2) {
+      testAssert(batchSize % 2 == 0);
+      const int halfTokens = (batchSize / 2) * seqLen;
+      applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
+      if(useCombinedQKV) {
+        const int combinedN = qTotalDim + kTotalDim + vTotalDim;
+        qPtr = qkvBuf.buf;
+        kPtr = (char*)qkvBuf.buf + (size_t)qTotalDim * sizeof(half);
+        vPtr = (char*)qkvBuf.buf + (size_t)(qTotalDim + kTotalDim) * sizeof(half);
+        qStrideElts = combinedN;
+        kvStrideElts = combinedN;
+        testAssert(qTotalDim % 8 == 0 && kTotalDim % 8 == 0);
+        applyZ2StridedBatchedMatMul(
+          cudaHandles, scratch, usingFP16, name + ":z2qkv",
+          combinedN, halfTokens, inChannels, qkvPackedWeights.buf, trunkScratchBuf, qkvBuf.buf
+        );
+        applyZ2HadamardInplace(usingFP16, qkvBuf.buf, (size_t)halfTokens * combinedN, cudaHandles->stream, name.c_str());
+      }
+      else {
+        qPtr = qkvBuf.buf;
+        kPtr = (char*)qkvBuf.buf + scratch->getBufSizeXY(qTotalDim);
+        vPtr = (char*)qkvBuf.buf + scratch->getBufSizeXY(qTotalDim + kTotalDim);
+        qStrideElts = qTotalDim;
+        kvStrideElts = kTotalDim;
+        testAssert(scratch->getBufSizeXY(qTotalDim) % 16 == 0);
+        testAssert(scratch->getBufSizeXY(qTotalDim + kTotalDim) % 16 == 0);
+        applyZ2StridedBatchedMatMul(cudaHandles, scratch, usingFP16, name + ":z2q", qTotalDim, halfTokens, inChannels, z2QProjWeights.buf, trunkScratchBuf, qPtr);
+        applyZ2HadamardInplace(usingFP16, qPtr, (size_t)halfTokens * qTotalDim, cudaHandles->stream, name.c_str());
+        applyZ2StridedBatchedMatMul(cudaHandles, scratch, usingFP16, name + ":z2k", kTotalDim, halfTokens, inChannels, z2KProjWeights.buf, trunkScratchBuf, kPtr);
+        applyZ2HadamardInplace(usingFP16, kPtr, (size_t)halfTokens * kTotalDim, cudaHandles->stream, name.c_str());
+        applyZ2StridedBatchedMatMul(cudaHandles, scratch, usingFP16, name + ":z2v", vTotalDim, halfTokens, inChannels, z2VProjWeights.buf, trunkScratchBuf, vPtr);
+        applyZ2HadamardInplace(usingFP16, vPtr, (size_t)halfTokens * vTotalDim, cudaHandles->stream, name.c_str());
+      }
+    }
+    else if(useCombinedQKV) {
       // One combined GEMM writes an interleaved [tokens, q|k|v] buffer, and Q/K/V are interior
       // column slices read via the combined row stride. FP16-only by construction.
       const int combinedN = qTotalDim + kTotalDim + vTotalDim;
@@ -4038,10 +4307,38 @@ struct TransformerAttentionBlock {
     // an off-board value overflows FP16 to infinity, the masking multiply produces inf * 0 = NaN,
     // which then propagates into on-board results. FP32 cannot realistically overflow but takes
     // the same masked path so both precisions behave identically.
-    if(maskBuf == NULL) {
+    if(isZ2) {
+      const int halfTokens = (batchSize / 2) * seqLen;
+      const int outInDim = numHeads * vHeadDim;
+      applyZ2HadamardInplace(usingFP16, attnOutBuf.buf, (size_t)halfTokens * outInDim, cudaHandles->stream, name.c_str());
+      applyZ2StridedBatchedMatMul(
+        cudaHandles, scratch, usingFP16, name + ":z2out",
+        inChannels, halfTokens, outInDim, z2OutProjWeights.buf, attnOutBuf.buf, trunkScratchBuf
+      );
+      if(maskBuf == NULL) {
+        applyZ2HadamardAddInplace(usingFP16, trunkBuf, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
+        if(trunkRowSumSq != NULL)
+          trunkRowSumSq->valid = false;
+      }
+      else {
+        applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * inChannels, cudaHandles->stream, name.c_str());
+        if(pendingTrunkDelta != NULL) {
+          *pendingTrunkDelta = trunkScratchBuf;
+        }
+        else if(!usingFP16) {
+          customCudaMaskedResidualAddNHWC((float*)trunkBuf, (const float*)trunkScratchBuf, (const float*)maskBuf, batchSize, seqLen, inChannels, cudaHandles->stream);
+          CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+        }
+        else {
+          customCudaMaskedResidualAddNHWC((half*)trunkBuf, (const half*)trunkScratchBuf, (const half*)maskBuf, batchSize, seqLen, inChannels, cudaHandles->stream);
+          CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+        }
+      }
+    }
+    else if(maskBuf == NULL) {
       // Also leave the updated trunk's row statistics for the next block if it uses them.
       const bool produceRowSumSq = trunkRowSumSq != NULL && trunkRowSumSq->produce;
-      outProj.apply(
+      outProj->apply(
         cudaHandles, scratch, matBatchSize, attnOutBuf.buf, trunkBuf, workspaceBuf, workspaceBytes, true,
         produceRowSumSq ? trunkRowSumSq->buf : nullptr);
       if(trunkRowSumSq != NULL)
@@ -4049,7 +4346,7 @@ struct TransformerAttentionBlock {
       CUDA_ERR(name.c_str(), cudaPeekAtLastError());
     }
     else {
-      outProj.apply(cudaHandles, scratch, matBatchSize, attnOutBuf.buf, trunkScratchBuf, workspaceBuf, workspaceBytes);
+      outProj->apply(cudaHandles, scratch, matBatchSize, attnOutBuf.buf, trunkScratchBuf, workspaceBuf, workspaceBytes);
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
       CudaUtils::debugPrint3D(KATAGO_GPU_BACKEND_NAME " Attn outProj", trunkScratchBuf, batchSize, inChannels, seqLen, usingNHWC, usingFP16, maskBuf);
@@ -4082,6 +4379,7 @@ struct TransformerFFNBlock {
   const int numChannels;
   const int ffnChannels;
   const bool useSwiGLU;
+  const bool isZ2;
 
   const int nnXLen;
   const int nnYLen;
@@ -4089,7 +4387,8 @@ struct TransformerFFNBlock {
   const bool usingNHWC;
 
   const TransformerRMSNormLayer preLN;
-  const MatMulLayer linear2;
+  std::unique_ptr<MatMulLayer> linear2;
+  SharedDeviceBuf z2Linear2Weights;
 
   // linear1 and the gate share the same shape and input, so their weights are packed
   // contiguously: in-major for the unfused strided-batched GEMM path, or out-major
@@ -4112,7 +4411,7 @@ struct TransformerFFNBlock {
   // RMSNorm kernel.
   static bool foldsPreLNGain(CudaHandles* cudaHandles, const TransformerFFNDesc* desc, bool useFP16) {
 #if defined(KATAGO_GPU_HIP) && !defined(DEBUG_INTERMEDIATE_VALUES)
-    return useFP16 && cudaHandles->fusedGemmEnabled && desc->ffnChannels % 8 == 0 && desc->numChannels % 8 == 0;
+    return useFP16 && !desc->isZ2 && cudaHandles->fusedGemmEnabled && desc->ffnChannels % 8 == 0 && desc->numChannels % 8 == 0;
 #else
     (void)cudaHandles; (void)desc; (void)useFP16;
     return false;
@@ -4123,7 +4422,7 @@ struct TransformerFFNBlock {
   // Exact boards: whether the SwiGLU GEMM can apply preLN from the trunk's row statistics, as for
   // TransformerAttentionBlock::usesTrunkRowSumSq.
   bool usesTrunkRowSumSq(const CudaHandles* cudaHandles, int batchSize) const {
-    if(ffnSwiGLUWeights.buf == nullptr || numChannels % 32 != 0)
+    if(isZ2 || ffnSwiGLUWeights.buf == nullptr || numChannels % 32 != 0)
       return false;
     return !rocmFusedGemmChoseHipblas(
       cudaHandles, batchSize * nnXLen * nnYLen, 2 * ffnChannels, numChannels, numChannels, ffnChannels,
@@ -4147,12 +4446,12 @@ struct TransformerFFNBlock {
     numChannels(desc->numChannels),
     ffnChannels(desc->ffnChannels),
     useSwiGLU(desc->useSwiGLU),
+    isZ2(desc->isZ2),
     nnXLen(nnX),
     nnYLen(nnY),
     usingFP16(useFP16),
     usingNHWC(useNHWC),
-    preLN(cudaHandles, &desc->preLN, useFP16, foldsPreLNGain(cudaHandles, desc, useFP16)),
-    linear2(cudaHandles, &desc->linear2, useFP16, true)
+    preLN(cudaHandles, &desc->preLN, useFP16, foldsPreLNGain(cudaHandles, desc, useFP16))
   {
     if(!useSwiGLU) {
       throw StringError("Non-SwiGLU transformer FFN is not yet supported in " KATAGO_GPU_BACKEND_NAME " backend");
@@ -4164,6 +4463,44 @@ struct TransformerFFNBlock {
     testAssert(desc->linearGate.outChannels == desc->linear1.outChannels);
     testAssert(desc->linear1.inChannels == numChannels);
     testAssert(desc->linear1.outChannels == ffnChannels);
+    if(isZ2) {
+      // Pack [W13_e; W13_o] where each W13 is [numChannels, 2*ffnChannels] in-major ([linear1 | linearGate] per input channel).
+      const size_t combinedN = (size_t)2 * ffnChannels;
+      const size_t halfMat = (size_t)numChannels * combinedN;
+      vector<float> packedUp(2 * halfMat);
+      for(int i = 0; i < numChannels; i++) {
+        std::copy(
+          desc->linear1.weights.begin() + (size_t)i * ffnChannels,
+          desc->linear1.weights.begin() + (size_t)(i + 1) * ffnChannels,
+          packedUp.begin() + (size_t)i * combinedN);
+        std::copy(
+          desc->linearGate.weights.begin() + (size_t)i * ffnChannels,
+          desc->linearGate.weights.begin() + (size_t)(i + 1) * ffnChannels,
+          packedUp.begin() + (size_t)i * combinedN + ffnChannels);
+        std::copy(
+          desc->linear1Odd.weights.begin() + (size_t)i * ffnChannels,
+          desc->linear1Odd.weights.begin() + (size_t)(i + 1) * ffnChannels,
+          packedUp.begin() + halfMat + (size_t)i * combinedN);
+        std::copy(
+          desc->linearGateOdd.weights.begin() + (size_t)i * ffnChannels,
+          desc->linearGateOdd.weights.begin() + (size_t)(i + 1) * ffnChannels,
+          packedUp.begin() + halfMat + (size_t)i * combinedN + ffnChannels);
+      }
+      ffnPackedWeights = mallocAndCopyToDeviceMaybeShared(
+        name + ":z2FfnUpCombined",
+        [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2FfnUpCombined", packedUp, b, useFP16); },
+        desc, SharedWeightsKind::Z2_FFN_UP_COMBINED, useFP16, cudaHandles->shareModelWeights);
+      vector<float> packedDown;
+      packedDown.reserve(desc->linear2.weights.size() + desc->linear2Odd.weights.size());
+      packedDown.insert(packedDown.end(), desc->linear2.weights.begin(), desc->linear2.weights.end());
+      packedDown.insert(packedDown.end(), desc->linear2Odd.weights.begin(), desc->linear2Odd.weights.end());
+      z2Linear2Weights = mallocAndCopyToDeviceMaybeShared(
+        name + ":z2FfnDown",
+        [&](void*& b){ CudaUtils::mallocAndCopyToDevice(name + ":z2FfnDown", packedDown, b, useFP16); },
+        desc, SharedWeightsKind::Z2_FFN_DOWN_MATMUL, useFP16, cudaHandles->shareModelWeights);
+      return;
+    }
+    linear2 = std::make_unique<MatMulLayer>(cudaHandles, &desc->linear2, useFP16, true);
 #if defined(KATAGO_GPU_CUDA) && defined(USE_CUTLASS_FUSED_FFN)
     if(cudaHandles->fusedFFNEnabled && useFP16) {
       usingFusedFFN = CudaFusedFFN::supportsShape(ffnChannels, numChannels);
@@ -4298,6 +4635,56 @@ struct TransformerFFNBlock {
     CudaUtils::debugPrint3D(KATAGO_GPU_BACKEND_NAME " FFN RMSNorm out", trunkScratchBuf, batchSize, numChannels, seqLen, usingNHWC, usingFP16, maskBuf);
 #endif
 
+    if(isZ2) {
+      testAssert(batchSize % 2 == 0);
+      const int halfTokens = (batchSize / 2) * seqLen;
+      applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
+
+      SizedBuf<void*> ffnX13Buf(scratch->allocator, scratch->getBufSizeXY(2 * ffnChannels));
+      SizedBuf<void*> ffnActBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
+
+      applyZ2StridedBatchedMatMul(
+        cudaHandles, scratch, usingFP16, name + ":z2ffn13",
+        2 * ffnChannels, halfTokens, numChannels, ffnPackedWeights.buf, trunkScratchBuf, ffnX13Buf.buf
+      );
+
+      if(!usingFP16) {
+        customCudaZ2HadamardSwiGLU((const float*)ffnX13Buf.buf, (float*)ffnActBuf.buf, halfTokens, ffnChannels, cudaHandles->stream);
+      }
+      else {
+        customCudaZ2HadamardSwiGLU((const half*)ffnX13Buf.buf, (half*)ffnActBuf.buf, halfTokens, ffnChannels, cudaHandles->stream);
+      }
+      CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+
+      applyZ2StridedBatchedMatMul(
+        cudaHandles, scratch, usingFP16, name + ":z2ffn2",
+        numChannels, halfTokens, ffnChannels, z2Linear2Weights.buf, ffnActBuf.buf, trunkScratchBuf
+      );
+
+      if(maskBuf == NULL) {
+        applyZ2HadamardAddInplace(usingFP16, trunkBuf, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
+        if(trunkRowSumSq != NULL)
+          trunkRowSumSq->valid = false;
+        if(outNorm != NULL)
+          outNorm->apply(cudaHandles, batchSize, trunkBuf, maskBuf, outNormBuf);
+      }
+      else {
+        applyZ2HadamardInplace(usingFP16, trunkScratchBuf, (size_t)halfTokens * numChannels, cudaHandles->stream, name.c_str());
+        if(pendingTrunkDelta != NULL) {
+          *pendingTrunkDelta = trunkScratchBuf;
+        }
+        else if(!usingFP16) {
+          customCudaMaskedResidualAddNHWC((float*)trunkBuf, (const float*)trunkScratchBuf, (const float*)maskBuf, batchSize, seqLen, numChannels, cudaHandles->stream);
+          CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+        }
+        else {
+          customCudaMaskedResidualAddNHWC((half*)trunkBuf, (const half*)trunkScratchBuf, (const half*)maskBuf, batchSize, seqLen, numChannels, cudaHandles->stream);
+          CUDA_ERR(name.c_str(), cudaPeekAtLastError());
+        }
+      }
+      return;
+    }
+
     // Steps 2 and 3: linear1 and gate projections, then SwiGLU combining them. When chosen at
     // construction, the CUTLASS fused dual GEMM (CUDA) or a fused GEMM with a SwiGLU epilogue (ROCm,
     // if it times faster) computes all three in one kernel with no intermediate global memory
@@ -4377,8 +4764,8 @@ struct TransformerFFNBlock {
     if(maskBuf == NULL) {
 #if defined(KATAGO_GPU_HIP) && !defined(DEBUG_INTERMEDIATE_VALUES)
       // The stack's final norm in linear2's epilogue; nothing after this block needs row statistics.
-      if(outNorm != NULL && linear2.canApplyAddNormAct() && outNorm->usingFP16 && outNorm->usingNHWC) {
-        linear2.applyAddNormAct(
+      if(outNorm != NULL && linear2->canApplyAddNormAct() && outNorm->usingFP16 && outNorm->usingNHWC) {
+        linear2->applyAddNormAct(
           cudaHandles, batchSize, seqLen, ffnBuf.buf, trunkBuf, NULL,
           outNorm->mergedScaleBuf.buf, outNorm->mergedBiasBuf.buf, outNorm->activation, outNormBuf);
         if(trunkRowSumSq != NULL)
@@ -4389,7 +4776,7 @@ struct TransformerFFNBlock {
 #endif
       // Also leave the updated trunk's row statistics for the next block if it uses them.
       const bool produceRowSumSq = trunkRowSumSq != NULL && trunkRowSumSq->produce;
-      linear2.apply(
+      linear2->apply(
         cudaHandles, scratch, matBatchSize, ffnBuf.buf, trunkBuf, workspaceBuf, workspaceBytes, true,
         produceRowSumSq ? trunkRowSumSq->buf : nullptr);
       if(trunkRowSumSq != NULL)
@@ -4399,7 +4786,7 @@ struct TransformerFFNBlock {
         outNorm->apply(cudaHandles,batchSize,trunkBuf,maskBuf,outNormBuf);
     }
     else {
-      linear2.apply(cudaHandles, scratch, matBatchSize, ffnBuf.buf, trunkScratchBuf, workspaceBuf, workspaceBytes, false);
+      linear2->apply(cudaHandles, scratch, matBatchSize, ffnBuf.buf, trunkScratchBuf, workspaceBuf, workspaceBytes, false);
 
       if(pendingTrunkDelta != NULL) {
         // Defer the add so the next block can fuse it into its pre-norm.
@@ -5422,6 +5809,7 @@ struct Model {
   const bool usingFP16;
   const bool usingNHWC;
   const bool inputsUsingNHWC;
+  const bool colorEquivariantZ2;
 
   std::unique_ptr<Trunk> trunk;
   std::unique_ptr<PolicyHead> policyHead;
@@ -5456,8 +5844,13 @@ struct Model {
     numOwnershipChannels(desc->numOwnershipChannels),
     usingFP16(useFP16),
     usingNHWC(useNHWC),
-    inputsUsingNHWC(inputsUseNHWC)
+    inputsUsingNHWC(inputsUseNHWC),
+    colorEquivariantZ2(desc->trunk.colorEquivariantZ2)
   {
+    if(colorEquivariantZ2 && numInputMetaChannels > 0)
+      throw StringError("Z2 color-equivariant models do not support SGF metadata inputs");
+    if(colorEquivariantZ2 && !useNHWC)
+      throw StringError("Z2 color-equivariant models require NHWC layout in " KATAGO_GPU_BACKEND_NAME " backend");
     if(nnXLen > NNPos::MAX_BOARD_LEN)
       throw StringError(Global::strprintf("nnXLen (%d) is greater than NNPos::MAX_BOARD_LEN (%d)",
         nnXLen, NNPos::MAX_BOARD_LEN
@@ -5492,7 +5885,8 @@ struct Model {
     CudaUtils::checkBufferSize(maxBatchSize,nnXLen,nnYLen,numScoreValueChannels);
     CudaUtils::checkBufferSize(maxBatchSize,nnXLen,nnYLen,numOwnershipChannels);
 
-    manager = std::make_unique<CudnnManager>(name, maxBatchSize, nnXLen, nnYLen);
+    const int internalMaxBatchSize = colorEquivariantZ2 ? (2 * maxBatchSize) : maxBatchSize;
+    manager = std::make_unique<CudnnManager>(name, internalMaxBatchSize, nnXLen, nnYLen);
     trunk = std::make_unique<Trunk>(cudaHandles,manager.get(),&desc->trunk,nnXLen,nnYLen,inputsUseNHWC,useFP16,useNHWC);
     policyHead = std::make_unique<PolicyHead>(cudaHandles,manager.get(),&desc->policyHead,nnXLen,nnYLen,useFP16,useNHWC);
     valueHead = std::make_unique<ValueHead>(cudaHandles,manager.get(),&desc->valueHead,nnXLen,nnYLen,useFP16,useNHWC);
@@ -5508,12 +5902,13 @@ struct Model {
   ) const {
     size_t bytes = 0;
     size_t b;
+    const int trunkBatch = colorEquivariantZ2 ? (2 * batchSize) : batchSize;
 
-    b = trunk->requiredWorkspaceBytes(cudaHandles,batchSize);
+    b = trunk->requiredWorkspaceBytes(cudaHandles,trunkBatch);
     bytes = std::max(bytes,b);
     b = policyHead->requiredWorkspaceBytes(cudaHandles,batchSize);
     bytes = std::max(bytes,b);
-    b = valueHead->requiredWorkspaceBytes(cudaHandles,batchSize);
+    b = valueHead->requiredWorkspaceBytes(cudaHandles,trunkBatch);
     bytes = std::max(bytes,b);
 
     return bytes;
@@ -5541,6 +5936,130 @@ struct Model {
   ) const {
     // The attention bias derived from this forward's mask has not been built yet.
     scratch->attnBiasBuiltThisForward = false;
+
+    if(colorEquivariantZ2) {
+      const int batchSize2 = 2 * batchSize;
+      const int xySize = nnXLen * nnYLen;
+
+      SizedBuf<void*> input2B(scratch->allocator, scratch->getBufSizeXY(numInputChannels));
+      SizedBuf<void*> inputGlobal2B(scratch->allocator, scratch->getBufSize(numInputGlobalChannels + 1));
+      if(!usingFP16) {
+        customCudaBuildZ2TwinInputs(
+          (const float*)inputBuf, (const float*)inputGlobalBuf,
+          (float*)input2B.buf, (float*)inputGlobal2B.buf,
+          batchSize, numInputChannels, xySize, numInputGlobalChannels, inputsUsingNHWC, cudaHandles->stream
+        );
+      }
+      else {
+        customCudaBuildZ2TwinInputs(
+          (const half*)inputBuf, (const half*)inputGlobalBuf,
+          (half*)input2B.buf, (half*)inputGlobal2B.buf,
+          batchSize, numInputChannels, xySize, numInputGlobalChannels, inputsUsingNHWC, cudaHandles->stream
+        );
+      }
+      CUDA_ERR("modelBuildZ2TwinInputs", cudaPeekAtLastError());
+
+      SizedBuf<void*> mask(scratch->allocator, scratch->getBufSizeXY(1));
+      SizedBuf<void*> maskFloat(scratch->allocator, scratch->getBufSizeXYFloat(1));
+      SizedBuf<void*> maskSum(scratch->allocator, scratch->getBufSizeFloat(1));
+
+      void* maskBuf = mask.buf;
+      float* maskFloatBuf = (float*)maskFloat.buf;
+      float* maskSumBuf = (float*)maskSum.buf;
+
+      if(!usingFP16) {
+        if(inputsUsingNHWC)
+          customCudaChannel0ExtractNHWC((const float*)input2B.buf, (float*)maskBuf, batchSize2, xySize, numInputChannels, cudaHandles->stream);
+        else
+          customCudaChannel0ExtractNCHW((const float*)input2B.buf, (float*)maskBuf, batchSize2, numInputChannels, xySize, cudaHandles->stream);
+        CUDA_ERR("modelExtractMaskZ2", cudaPeekAtLastError());
+      }
+      else {
+        if(inputsUsingNHWC)
+          customCudaChannel0ExtractNHWC((const half*)input2B.buf, (half*)maskBuf, batchSize2, xySize, numInputChannels, cudaHandles->stream);
+        else
+          customCudaChannel0ExtractNCHW((const half*)input2B.buf, (half*)maskBuf, batchSize2, numInputChannels, xySize, cudaHandles->stream);
+        CUDA_ERR("modelExtractMaskZ2", cudaPeekAtLastError());
+      }
+
+      fillMaskFloatBufAndMaskSumBuf(cudaHandles, maskBuf, maskFloatBuf, maskSumBuf, usingFP16, batchSize2, nnXLen, nnYLen);
+
+      if(requireExactNNLen) {
+        maskBuf = NULL;
+        maskFloatBuf = NULL;
+      }
+
+      SizedBuf<void*> trunkBuf(scratch->allocator, scratch->getBufSizeXY(trunk->trunkNumChannels));
+      trunk->apply(
+        cudaHandles,
+        scratch,
+        batchSize2,
+        input2B.buf,
+        inputGlobal2B.buf,
+        inputMetaBuf,
+        maskBuf,
+        maskSumBuf,
+        trunkBuf.buf,
+        workspaceBuf,
+        workspaceBytes
+      );
+
+      SizedBuf<void*> headsTrunkBuf(scratch->allocator, scratch->getBufSizeXY(2 * trunk->trunkNumChannels));
+      if(!usingFP16) {
+        customCudaZ2ConcatTwinStreamsNHWC(
+          (const float*)trunkBuf.buf, (float*)headsTrunkBuf.buf,
+          batchSize * xySize, trunk->trunkNumChannels, cudaHandles->stream
+        );
+      }
+      else {
+        customCudaZ2ConcatTwinStreamsNHWC(
+          (const half*)trunkBuf.buf, (half*)headsTrunkBuf.buf,
+          batchSize * xySize, trunk->trunkNumChannels, cudaHandles->stream
+        );
+      }
+      CUDA_ERR("modelZ2ConcatStreams", cudaPeekAtLastError());
+
+      policyHead->apply(
+        cudaHandles,
+        scratch,
+        batchSize,
+        maskBuf,
+        maskFloatBuf,
+        maskSumBuf,
+        headsTrunkBuf.buf,
+        policyPassBuf,
+        policyBuf,
+        workspaceBuf,
+        workspaceBytes
+      );
+
+      SizedBuf<void*> val2B(scratch->allocator, scratch->getBufSizeFloat(valueHead->valueChannels));
+      SizedBuf<void*> scoreVal2B(scratch->allocator, scratch->getBufSizeFloat(valueHead->scoreValueChannels));
+      SizedBuf<void*> own2B(scratch->allocator, scratch->getBufSizeXYFloat(valueHead->ownershipChannels));
+
+      valueHead->apply(
+        cudaHandles,
+        scratch,
+        batchSize2,
+        maskBuf,
+        maskSumBuf,
+        headsTrunkBuf.buf,
+        (float*)val2B.buf,
+        (float*)scoreVal2B.buf,
+        own2B.buf,
+        workspaceBuf,
+        workspaceBytes
+      );
+
+      customCudaZ2CombineValueOutputs(
+        (const float*)val2B.buf, valueBuf,
+        (const float*)scoreVal2B.buf, scoreValueBuf, valueHead->scoreValueChannels,
+        (const float*)own2B.buf, (float*)ownershipBuf, xySize,
+        batchSize, cudaHandles->stream
+      );
+      CUDA_ERR("modelZ2CombineValue", cudaPeekAtLastError());
+      return;
+    }
 
     SizedBuf<void*> mask(scratch->allocator, scratch->getBufSizeXY(1));
     SizedBuf<void*> maskFloat(scratch->allocator, scratch->getBufSizeXYFloat(1));
@@ -5697,10 +6216,11 @@ struct Buffers {
   Buffers& operator=(const Buffers&) = delete;
 
   Buffers(CudaHandles* cudaHandles, const Model& m, const ScratchBuffers& scratch) {
-    size_t batchXYFloatBytes = (size_t)scratch.batchXYFloatBytes;
-    size_t batchFloatBytes = (size_t)scratch.batchFloatBytes;
-    size_t batchXYBytes = (size_t)scratch.batchXYBytes;
-    size_t batchBytes = (size_t)scratch.batchBytes;
+    (void)scratch;
+    size_t batchXYFloatBytes = (size_t)m.maxBatchSize * m.nnXLen * m.nnYLen * sizeof(float);
+    size_t batchFloatBytes = (size_t)m.maxBatchSize * sizeof(float);
+    size_t batchXYBytes = (size_t)m.maxBatchSize * m.nnXLen * m.nnYLen * (m.usingFP16 ? sizeof(half_t) : sizeof(float));
+    size_t batchBytes = (size_t)m.maxBatchSize * (m.usingFP16 ? sizeof(half_t) : sizeof(float));
 
     inputBufBytesFloat = m.numInputChannels * batchXYFloatBytes;
     inputBufBytes = m.numInputChannels * batchXYBytes;
@@ -6145,7 +6665,8 @@ struct ComputeHandle {
       cudaHandles.get(), &(loadedModel->modelDesc), maxBatchSize,
       nnXLen, nnYLen, inputsUseNHWC, useFP16, useNHWC
     );
-    scratch = std::make_unique<ScratchBuffers>(maxBatchSize, nnXLen, nnYLen, useFP16);
+    const int scratchMaxBatch = loadedModel->modelDesc.trunk.colorEquivariantZ2 ? (2 * maxBatchSize) : maxBatchSize;
+    scratch = std::make_unique<ScratchBuffers>(scratchMaxBatch, nnXLen, nnYLen, useFP16);
     buffers = std::make_unique<Buffers>(cudaHandles.get(), *model, *scratch);
 
     //Synchronize after creating buffers and copying all the weights, just in case. Only this
@@ -6251,7 +6772,8 @@ struct ComputeHandle {
       cudaHandles.get(), &(loadedModel->modelDesc), maxBatchSize,
       nnXLen, nnYLen, inputsUseNHWC, useFP16, useNHWC
     );
-    scratch = std::make_unique<ScratchBuffers>(maxBatchSize, nnXLen, nnYLen, useFP16);
+    const int scratchMaxBatch = loadedModel->modelDesc.trunk.colorEquivariantZ2 ? (2 * maxBatchSize) : maxBatchSize;
+    scratch = std::make_unique<ScratchBuffers>(scratchMaxBatch, nnXLen, nnYLen, useFP16);
     buffers = std::make_unique<Buffers>(cudaHandles.get(), *model, *scratch);
 
     //Synchronize after creating buffers and copying all the weights, just in case. As in the CUDA
@@ -6294,13 +6816,14 @@ struct ComputeHandle {
 // anything, since cuDNN and MIOpen setup for every batch size up to the max can take minutes.
 static void checkMaxBatchSizeForKernels(const ComputeContext* context, const LoadedModel* loadedModel, int maxBatchSize) {
   const ModelDesc& desc = loadedModel->modelDesc;
+  const int effectiveMaxBatchSize = desc.trunk.colorEquivariantZ2 ? (2 * maxBatchSize) : maxBatchSize;
   const int64_t numPositions = (int64_t)context->nnXLen * context->nnYLen;
   int64_t maxChannels = desc.maxChannelsPerPosition();
   if(desc.maxAttentionHeads() > 0)
     maxChannels = std::max(maxChannels, numPositions);
   ModelDesc::checkMaxBatchSizeFits(
     KATAGO_GPU_BACKEND_NAME, "its widest activation tensor, with " + Global::int64ToString(maxChannels) + " values per board position,",
-    maxBatchSize, numPositions * maxChannels, TensorLimits::MAX_ELEMENTS_INT32_INDEXED);
+    effectiveMaxBatchSize, numPositions * maxChannels, TensorLimits::MAX_ELEMENTS_INT32_INDEXED);
 }
 
 #ifdef KATAGO_GPU_CUDA
@@ -6362,7 +6885,7 @@ ComputeHandle* NeuralNet::createComputeHandle(
   //tied to FP16/tensor-cores - the transformer kernels have FP32 paths too. So for transformer models
   //force NHWC regardless of the FP16/NHWC-mode decision above, otherwise FP32 (or NHWC=false) would hit
   //the "NCHW layout not supported" throw. No effect on convnets.
-  if(!useNHWC && loadedModel->modelDesc.trunk.hasAnyTransformerBlocks()) {
+  if(!useNHWC && (loadedModel->modelDesc.trunk.hasAnyTransformerBlocks() || loadedModel->modelDesc.trunk.colorEquivariantZ2)) {
     if(context->useNHWCMode == enabled_t::False)
       throw StringError("CUDA backend: transformer models require NHWC, but cudaUseNHWC=false was set");
     useNHWC = true;
@@ -6453,7 +6976,7 @@ ComputeHandle* NeuralNet::createComputeHandle(
   // The transformer block implementation (attention/RoPE/FFN) only supports NHWC, since its channel
   // projections assume the channel dim is contiguous per spatial position. Force NHWC for transformer
   // models regardless of the useNHWCMode decision above, matching the CUDA backend's behavior.
-  if(!useNHWC && loadedModel->modelDesc.trunk.hasAnyTransformerBlocks()) {
+  if(!useNHWC && (loadedModel->modelDesc.trunk.hasAnyTransformerBlocks() || loadedModel->modelDesc.trunk.colorEquivariantZ2)) {
     if(context->useNHWCMode == enabled_t::False)
       throw StringError("ROCm backend: transformer models require NHWC, but rocmUseNHWC=false was set");
     useNHWC = true;
